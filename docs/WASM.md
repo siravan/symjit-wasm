@@ -132,7 +132,7 @@ const model = await SymjitModel.compile(bytes, {
   layout of symjit's `evaluate_matrix`), `model.fast(...)`; `model.shape` is the custom section.
 
 `js/compiler.mjs` drives the compiler compiled to WebAssembly
-(`cargo build --release --target wasm32-unknown-unknown` → `symjit_wasm.wasm`, about 0.9 MB,
+(`cargo build --release --target wasm32-unknown-unknown --features sympy` → `symjit_wasm.wasm`, about 1.2 MB,
 no imports) through the C interface (`rust/sympy.rs`):
 
 ```js

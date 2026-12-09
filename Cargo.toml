@@ -30,8 +30,10 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 symjit = { version = "2.29.4", default-features = false }
 
 [features]
-default = ["sympy"]
-# the C interface of the Python package (compiling SymPy models)
+default = []
+# the C interface (`rust/sympy.rs`): the compiler built for the browser (`js/compiler.mjs`)
+# needs it; off by default, as its unprefixed C functions (`compile`, `load`, ...) would
+# clash with other libraries, e.g. symjit's
 sympy = []
 
 [lib]

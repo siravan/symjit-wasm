@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 # a library: no lock file
 Cargo.lock
+
+# the compiler built for the browser (see README.md)
+*.wasm

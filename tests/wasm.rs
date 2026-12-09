@@ -731,6 +731,8 @@ fn compiler_runs_in_webassembly() {
             "--offline",
             "--target",
             "wasm32-unknown-unknown",
+            "--features",
+            "sympy",
             "--manifest-path",
         ])
         .arg(root.join("Cargo.toml"))

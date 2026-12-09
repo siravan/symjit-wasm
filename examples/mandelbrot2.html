@@ -13,7 +13,7 @@
   Build the compiler and serve the crate's directory (browsers do not fetch modules from
   file:// pages):
 
-      cargo build --release --target wasm32-unknown-unknown
+      cargo build --release --target wasm32-unknown-unknown --features sympy
       python3 -m http.server 8000
       open http://localhost:8000/examples/mandelbrot.html
 
@@ -114,7 +114,7 @@ import { SymjitCompiler, options } from "./compiler.mjs";
 import { SymjitModel } from "./symjit.mjs";
 
 const COMPILER_URL = new URLSearchParams(location.search).get("wasm")
-    ?? "symjit_wasm.wasm";
+    ?? "../target/wasm32-unknown-unknown/release/symjit_wasm.wasm";
 
 // escape radius: a large one makes the smooth iteration count smooth
 const RADIUS = 16;
@@ -253,7 +253,7 @@ try {
     await render();
 } catch (e) {
     showError(`Cannot start: ${e.message ?? e}\n\nBuild the compiler and serve the crate's directory:\n` +
-        "    cargo build --release --target wasm32-unknown-unknown\n" +
+        "    cargo build --release --target wasm32-unknown-unknown --features sympy\n" +
         "    python3 -m http.server 8000\n" +
         "then open http://localhost:8000/examples/mandelbrot.html");
 }

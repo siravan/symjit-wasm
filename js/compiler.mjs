@@ -1,5 +1,5 @@
 // compiler.mjs: symjit-wasm's compiler, itself compiled to WebAssembly
-// (`cargo build --release --target wasm32-unknown-unknown` -> symjit_wasm.wasm), driven from
+// (`cargo build --release --target wasm32-unknown-unknown --features sympy` -> symjit_wasm.wasm), driven from
 // JavaScript through its C interface (rust/sympy.rs). It turns models into modules, which
 // symjit.mjs runs:
 //
