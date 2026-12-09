@@ -663,6 +663,58 @@ fn sjb_files_are_exchanged_with_symjit() {
     }
 }
 
+#[test]
+fn json_files_are_exchanged_with_symjit() {
+    // the "symjit-application" JSON form (symjit 2.29), both ways
+    let d = dir("json");
+    let (states, obs) = big!(symjit);
+    let mut jit = symjit::Compiler::with_config(jit_config(3))
+        .compile(&states, &obs)
+        .unwrap();
+    let reference: Vec<Vec<f64>> = POINTS.iter().map(|p| jit.call(p)).collect();
+    let text = jit.to_json().unwrap();
+
+    let config = sw::Config::new(sw::CompilerType::Wasm, 0).unwrap();
+    let app = sw::Application::from_json(&text, &config).unwrap();
+    let module = write_module(&d, "from_symjit", app.wasm().unwrap());
+    if let Some(obs) = run(&module, "call", &pts(), json!({})) {
+        assert_eq!(bits(&obs), bits(&reference));
+    }
+
+    // written here: symjit's file but for the writer's version and the prepared machine-code
+    // kernels (none here); read back to the same module and by symjit
+    let ours = app.to_json().unwrap();
+    let strip = |text: &str| {
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("symjit_version");
+        o.remove("prepared");
+        v
+    };
+    assert_eq!(strip(&ours), strip(&text));
+    let again = sw::Application::from_json(&ours, &config).unwrap();
+    assert_eq!(again.wasm(), app.wasm());
+    let jit_config = symjit::Config::new(symjit::CompilerType::Native, 0).unwrap();
+    let mut jit = symjit::Application::from_json(&ours, &jit_config).unwrap();
+    let obs: Vec<Vec<f64>> = POINTS.iter().map(|p| jit.call(p)).collect();
+    assert_eq!(bits(&obs), bits(&reference));
+
+    // a complex model: "json" keeps the complex MIR, "json-complex" (or `complexify`) the
+    // real MIR, which cannot be read back
+    let mut app = translate(FUNCTIONS, symbolica_opt(2, true), None);
+    let path = d.join("complex.json");
+    assert!(app.dump(path.to_str().unwrap(), "json"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, app.to_json().unwrap());
+    let again = sw::Application::from_json(&text, &config).unwrap();
+    assert_eq!(again.wasm(), app.wasm());
+    assert!(app.dump(path.to_str().unwrap(), "json-complex"));
+    app.complexify().unwrap();
+    let complexified = app.to_json().unwrap();
+    assert_eq!(complexified, std::fs::read_to_string(&path).unwrap());
+    assert!(sw::Application::from_json(&complexified, &config).is_err());
+}
+
 /// The crate compiled to WebAssembly (as for a browser) compiles models in Node; the modules
 /// it writes compute the bits of the modules compiled natively.
 #[test]

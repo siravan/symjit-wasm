@@ -251,6 +251,53 @@ pub unsafe extern "C" fn save(q: *const CompilerResult, file: *const c_char) -> 
     }
 }
 
+/// Loads an application from the JSON text `text` (a "symjit-application" file:
+/// `Application::from_json`), compiled as `load` compiles a saved one; `df` supplies the defined
+/// functions (NULL: none).
+///
+/// # Safety
+/// `text` must be a null-terminated string and `df` NULL or a valid `Defuns`.
+///
+#[no_mangle]
+pub unsafe extern "C" fn load_json(text: *const c_char, df: *mut Defuns) -> *const CompilerResult {
+    let mut res = CompilerResult {
+        app: None,
+        status: CompilerStatus::Incomplete,
+        msg: CString::from_str("Success").unwrap(),
+    };
+
+    let df: Defuns = unsafe {
+        if df.is_null() {
+            Defuns::new()
+        } else {
+            (&*df).clone()
+        }
+    };
+
+    let text = unsafe {
+        match CStr::from_ptr(text).to_str() {
+            Ok(text) => text,
+            Err(err) => {
+                res.msg = error_message("JSON parse error", &err);
+                return Box::into_raw(Box::new(res)) as *const _;
+            }
+        }
+    };
+
+    match Application::from_json(text, &Config::from_defuns(df).unwrap()) {
+        Ok(app) => {
+            res.app = Some(app);
+            res.status = CompilerStatus::Ok;
+        }
+        Err(err) => {
+            res.status = CompilerStatus::ParseError;
+            res.msg = error_message("JSON parse error", &err);
+        }
+    }
+
+    Box::into_raw(Box::new(res)) as *const _
+}
+
 /// Checks the status of a CompilerResult.
 ///
 /// Returns a null-terminated string representing the status message.
@@ -452,6 +499,46 @@ pub unsafe extern "C" fn wasm_bytes(q: *const CompilerResult) -> *const u8 {
     }
 }
 
+/// The MIR of the saved application (`.sjb`) in `buf[0 .. len]` as JSON, without compiling it
+/// (`Application::sjb_mir_json`): `what` is "json" or "json-complex". Returns a null-terminated
+/// string the caller frees with `free_string`, or NULL when the bytes are not a saved application
+/// or `what` is unknown.
+///
+/// # Safety
+/// `buf` must point to `len` readable bytes and `what` to a null-terminated string.
+///
+#[no_mangle]
+pub unsafe extern "C" fn sjb_mir_json(
+    buf: *const u8,
+    len: usize,
+    what: *const c_char,
+) -> *mut c_char {
+    if buf.is_null() || what.is_null() {
+        return std::ptr::null_mut();
+    }
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf, len) };
+    let what = match unsafe { CStr::from_ptr(what).to_str() } {
+        Ok(what) => what,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    match Application::sjb_mir_json(&mut &bytes[..], &Config::default(), what) {
+        Ok(json) => CString::new(json).map_or(std::ptr::null_mut(), |s| s.into_raw()),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Frees a string returned by `sjb_mir_json`.
+///
+/// # Safety
+/// `s` must be NULL or a string `sjb_mir_json` returned, freed only once.
+///
+#[no_mangle]
+pub unsafe extern "C" fn free_string(s: *mut c_char) {
+    if !s.is_null() {
+        let _ = unsafe { CString::from_raw(s) };
+    }
+}
+
 /// Returns diagnostic measurements.
 ///
 /// # Safety
@@ -608,5 +695,27 @@ pub unsafe extern "C" fn symjit_alloc(size: usize) -> *mut u8 {
 pub unsafe extern "C" fn symjit_free(p: *mut u8, size: usize) {
     if !p.is_null() {
         drop(unsafe { Vec::from_raw_parts(p, 0, size.max(1)) });
+    }
+}
+
+/************************************************/
+
+/// Complexify an Application: its saved MIR becomes the complexified MIR.
+///
+/// For any complex Application, whether compiled with `fast_complex = true` or not. It also sets
+/// `fast_complex = false`.
+///
+/// # Safety
+/// It is the responsibility of the calling function to ensure that q points to a
+/// valid CompilerResult.
+///
+#[no_mangle]
+pub unsafe extern "C" fn complexify(q: *mut CompilerResult) -> bool {
+    let q: &mut CompilerResult = unsafe { &mut *q };
+
+    if let Some(app) = &mut q.app {
+        app.complexify().is_ok()
+    } else {
+        false
     }
 }

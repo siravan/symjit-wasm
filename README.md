@@ -6,7 +6,7 @@ self-contained WebAssembly modules, and, having no machine-code generator, execu
 or threads, it compiles to WebAssembly itself: the compiler runs in a browser next to the
 modules it makes. It is meant for symjit in Symbolica's WebAssembly build.
 
-Based on symjit 2.28 (`../stable`), with the WebAssembly generator of `sjb2wasm`
+Based on symjit 2.29.5 (`../stable`), with the WebAssembly generator of `sjb2wasm`
 (symjit-utils) as the sole backend:
 
 * removed: the amd64, arm64 and riscv64 backends, `memory.rs` and `machine.rs` (executable

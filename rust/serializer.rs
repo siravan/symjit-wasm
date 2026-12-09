@@ -108,6 +108,7 @@ const BINOP_COMPLEX: u8 = BinOp::Complex as u8;
 pub struct MirWriter {
     pub buf: Vec<u8>,
     pub ip: usize,
+    pub is_complexified: bool,
 }
 
 impl Default for MirWriter {
@@ -121,6 +122,7 @@ impl MirWriter {
         MirWriter {
             buf: Vec::new(),
             ip: 0,
+            is_complexified: false,
         }
     }
 
@@ -177,12 +179,14 @@ impl MirWriter {
                 self.reg(*xd);
                 self.reg(*yd);
                 self.loc(*loc);
+                self.is_complexified = true;
             }
             Instruction::SaveComplex { xs, ys, loc } => {
                 self.append_byte(SAVE_COMPLEX);
                 self.reg(*xs);
                 self.reg(*ys);
                 self.loc(*loc);
+                self.is_complexified = true;
             }
             Instruction::LoadConstMath { op, dst, s1, idx } => {
                 let op = *op as u8;
@@ -293,19 +297,28 @@ impl MirWriter {
                 self.reg(*y1);
                 self.reg(*x2);
                 self.reg(*y2);
+                self.is_complexified = true;
             }
         }
     }
 
     pub fn iter_mut(&mut self) -> MirIterator {
         let buf = std::mem::take(&mut self.buf);
-        MirIterator { buf, pos: 0 }
+        MirIterator {
+            buf,
+            pos: 0,
+            is_complexified: false,
+        }
     }
 
     pub fn iter(&self) -> MirIterator {
         // println!("{} instructions, {} bytes", self.ip, self.buf.len());
         let buf = self.buf.clone();
-        MirIterator { buf, pos: 0 }
+        MirIterator {
+            buf,
+            pos: 0,
+            is_complexified: false,
+        }
     }
 
     fn append_byte(&mut self, b: u8) {
@@ -399,7 +412,11 @@ impl Storage for Mir {
         }
 
         let mut mir = Mir {
-            code: MirWriter { buf, ip },
+            code: MirWriter {
+                buf,
+                ip,
+                is_complexified: iter.is_complexified,
+            },
             consts,
             labels: HashMap::new(),
             config: config.clone(),
@@ -410,6 +427,15 @@ impl Storage for Mir {
 
         Ok(mir)
     }
+
+    /// the instructions, the constants (bit patterns) and the labels (mir/json.rs)
+    fn save_json(&self) -> Result<serde_json::Value> {
+        super::mir::json::mir_to_json(self)
+    }
+
+    fn load_json(value: &serde_json::Value, config: &Config, _version: usize) -> Result<Self> {
+        super::mir::json::mir_from_json(value, config)
+    }
 }
 
 /* ********************************************** */
@@ -417,6 +443,7 @@ impl Storage for Mir {
 pub struct MirIterator {
     buf: Vec<u8>,
     pos: usize,
+    pub is_complexified: bool,
 }
 
 impl Iterator for MirIterator {
@@ -440,13 +467,18 @@ impl Iterator for MirIterator {
 impl MirIterator {
     pub fn new(writer: &mut MirWriter) -> MirIterator {
         let buf = std::mem::take(&mut writer.buf);
-        MirIterator { buf, pos: 0 }
+        MirIterator {
+            buf,
+            pos: 0,
+            is_complexified: false,
+        }
     }
 
     pub fn from_buf(buf: &[u8]) -> MirIterator {
         MirIterator {
             buf: buf.to_vec(),
             pos: 0,
+            is_complexified: false,
         }
     }
 
@@ -663,6 +695,7 @@ impl MirIterator {
                 s1,
                 s2,
             }),
+            // the complex number re + i im of a complex model: before Complexifier as after
             BINOP_COMPLEX => Ok(Instruction::Bi {
                 op: BinOp::Complex,
                 dst,
@@ -699,12 +732,14 @@ impl MirIterator {
                 Ok(Instruction::LoadConst { dst, idx })
             }
             LOAD_COMPLEX => {
+                self.is_complexified = true;
                 let xd = self.reg()?;
                 let yd = self.reg()?;
                 let loc = self.loc()?;
                 Ok(Instruction::LoadComplex { xd, yd, loc })
             }
             SAVE_COMPLEX => {
+                self.is_complexified = true;
                 let xs = self.reg()?;
                 let ys = self.reg()?;
                 let loc = self.loc()?;
@@ -929,6 +964,7 @@ impl MirIterator {
                 })
             }
             COMPLEX_BI_PLUS => {
+                self.is_complexified = true;
                 let xd = self.reg()?;
                 let yd = self.reg()?;
                 let x1 = self.reg()?;
@@ -946,6 +982,7 @@ impl MirIterator {
                 })
             }
             COMPLEX_BI_MINUS => {
+                self.is_complexified = true;
                 let xd = self.reg()?;
                 let yd = self.reg()?;
                 let x1 = self.reg()?;
@@ -963,6 +1000,7 @@ impl MirIterator {
                 })
             }
             COMPLEX_BI_TIMES => {
+                self.is_complexified = true;
                 let xd = self.reg()?;
                 let yd = self.reg()?;
                 let x1 = self.reg()?;
@@ -980,6 +1018,7 @@ impl MirIterator {
                 })
             }
             COMPLEX_BI_DIVIDE => {
+                self.is_complexified = true;
                 let xd = self.reg()?;
                 let yd = self.reg()?;
                 let x1 = self.reg()?;

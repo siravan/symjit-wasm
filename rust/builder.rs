@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 
@@ -7,6 +8,7 @@ use super::block::Block;
 use super::compactor::Compactor;
 use super::config::Config;
 use super::generator::Generator;
+use super::mir::json::{const_bits, parse_bits};
 use super::mir::Mir;
 use super::node::Node;
 use super::operation::Operation;
@@ -88,6 +90,10 @@ impl Builder {
     }
 
     pub fn add_unary(&mut self, op: Operation, arg: Node) -> Result<Node> {
+        if op.as_str() == "sign" {
+            return self.create_sign(arg);
+        }
+
         if !self.config.is_intrinsic_unary(&op) {
             self.ft.insert(op.to_string());
         }
@@ -195,6 +201,27 @@ impl Builder {
         self.block().add_branch_if(cond, &label, true);
 
         Ok(accum_var)
+    }
+
+    /// sympy's `sign`: 1, -1, or |x| (0 for +-0, NaN for NaN, as numpy) for a real x; z / |z|
+    /// (0 at 0) for a complex z. The comparisons are `lt` (NaN gives false; `gt` would give true).
+    pub fn create_sign(&mut self, arg: Node) -> Result<Node> {
+        let zero = self.create_const(0.0)?;
+
+        if self.config.is_complex() {
+            let abs = self.create_unary(Operation::new("abs"), arg.clone())?;
+            let cond = self.create_binary(Operation::new("eq"), abs.clone(), zero)?;
+            let unit = self.create_binary(Operation::Divide, arg.clone(), abs)?;
+            return self.create_ifelse(cond, arg, unit);
+        }
+
+        let one = self.create_const(1.0)?;
+        let minus_one = self.create_const(-1.0)?;
+        let neg = self.create_binary(Operation::new("lt"), arg.clone(), zero.clone())?;
+        let abs = self.create_unary(Operation::new("abs"), arg.clone())?;
+        let x0 = self.create_ifelse(neg, minus_one, abs)?;
+        let pos = self.create_binary(Operation::new("lt"), zero, arg)?;
+        self.create_ifelse(pos, one, x0)
     }
 
     pub fn create_ifelse(&mut self, cond: Node, true_val: Node, false_val: Node) -> Result<Node> {
@@ -410,6 +437,7 @@ impl Builder {
 
         ir.epilogue_indirect(cap, count_states, count_obs, count_params);
         ir.align();
+        ir.mark_data();
         self.append_const_section(ir);
         self.append_vt_section(mir, ir);
         ir.seal();
@@ -435,6 +463,7 @@ impl Builder {
 
         ir.epilogue_fast(cap, count_states, count_obs, idx_ret);
         ir.align();
+        ir.mark_data();
         self.append_const_section(ir);
         self.append_vt_section(mir, ir);
         ir.seal();
@@ -480,7 +509,11 @@ impl Storage for Builder {
 
         stream.write_all(&(self.ft.len() as u64).to_le_bytes())?;
 
-        for s in self.ft.iter() {
+        // sorted, so that the saved bytes do not depend on the iteration order of the HashSet
+        let mut ft: Vec<&String> = self.ft.iter().collect();
+        ft.sort();
+
+        for s in ft {
             super::strings::write(stream, s)?;
         }
 
@@ -521,4 +554,41 @@ impl Storage for Builder {
 
         Ok(builder)
     }
+
+    /// what `save` writes: the loop count, the stack size, the constants (bit patterns) and the
+    /// function table (sorted)
+    fn save_json(&self) -> Result<serde_json::Value> {
+        let mut ft: Vec<String> = self.ft.iter().cloned().collect();
+        ft.sort();
+
+        Ok(serde_json::to_value(JsonBuilder {
+            count_loops: self.count_loops,
+            count_stack: self.stack_size(),
+            consts: self.consts.iter().map(|x| const_bits(*x)).collect(),
+            ft,
+        })?)
+    }
+
+    fn load_json(value: &serde_json::Value, config: &Config, _version: usize) -> Result<Self> {
+        let j: JsonBuilder = serde_json::from_value(value.clone())?;
+        let mut builder = Builder::new(config.clone());
+        builder.count_loops = j.count_loops;
+        builder.count_stack = Some(j.count_stack);
+        builder.consts = j
+            .consts
+            .iter()
+            .map(|s| parse_bits(s))
+            .collect::<Result<_>>()?;
+        builder.ft = j.ft.into_iter().collect();
+        Ok(builder)
+    }
+}
+
+/// a builder's JSON form (`Storage::save_json`)
+#[derive(Serialize, Deserialize)]
+struct JsonBuilder {
+    count_loops: usize,
+    count_stack: usize,
+    consts: Vec<String>,
+    ft: Vec<String>,
 }

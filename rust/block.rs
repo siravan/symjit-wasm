@@ -55,6 +55,23 @@ impl Block {
     // add_* functions create a new Statement
 
     pub fn add_label(&mut self, label: &str) {
+        // A jump to this label with only labels after it jumps to where it would go anyway:
+        // drop it, and with it its condition (e.g. the jump over an empty else part, whose
+        // join takes a value computed before the if/else)
+        if let Some(k) = self
+            .stmts
+            .iter()
+            .rposition(|s| !matches!(s, Statement::Label { .. }))
+        {
+            if let Statement::Branch { label: l } | Statement::BranchIf { label: l, .. } =
+                &self.stmts[k]
+            {
+                if l == label {
+                    self.stmts.remove(k);
+                }
+            }
+        }
+
         self.stmts.push(Statement::Label {
             label: label.to_string(),
         });
@@ -87,10 +104,13 @@ impl Block {
     }
 
     /*
-     * trim_statements breaks up the right-hand sides of the assignments (`trim`: register
-     * pressure, and function calls into Call statements). It runs after `eliminate`. The
-     * call cache is cleared at labels and branches, as it is when they are added, so that
-     * calls in different branches are not merged.
+     * trim_statements breaks up every expression tree the statements compile (`trim`: register
+     * pressure, and function calls into Call statements): the right-hand sides of the
+     * assignments, the arguments of a call through memory (`LoadArgs`) and the conditions of
+     * the branches. The statements `trim` splits off go before the statement (a condition is
+     * evaluated where it branches, the arguments before the call they are loaded for). It runs
+     * after `eliminate`. The call cache is cleared at labels and branches, as it is when they
+     * are added, so that calls in different branches are not merged.
      */
     pub fn trim_statements(&mut self) {
         let stmts = std::mem::take(&mut self.stmts);
@@ -102,7 +122,24 @@ impl Block {
                     let rhs = self.process(rhs);
                     self.stmts.push(Statement::assign(lhs, rhs));
                 }
-                Statement::Label { .. } | Statement::Branch { .. } | Statement::BranchIf { .. } => {
+                Statement::LoadArgs { args } => {
+                    let args = args.into_iter().map(|arg| self.process(arg)).collect();
+                    self.stmts.push(Statement::load_args(args));
+                }
+                Statement::BranchIf {
+                    cond,
+                    label,
+                    is_else,
+                } => {
+                    let cond = self.process(cond);
+                    self.stmts.push(Statement::BranchIf {
+                        cond,
+                        label,
+                        is_else,
+                    });
+                    self.calls.clear();
+                }
+                Statement::Label { .. } | Statement::Branch { .. } => {
                     self.stmts.push(s);
                     self.calls.clear();
                 }
@@ -287,8 +324,18 @@ impl Block {
             }
         }
 
-        let left = self.process(left);
-        let right = self.process(right);
+        // `left` and `right` are trimmed (`trim_binary`): each needs at most `count_scratch`
+        // registers, but the pair needs one more when both need that many. The right operand is
+        // then computed first, into a temporary, as `trim_binary` does for an operation.
+        let count_scratch = self.config.count_scratch();
+        let right =
+            if left.ershov_number() == count_scratch && right.ershov_number() == count_scratch {
+                let r = self.create_tmp();
+                self.stmts.push(Statement::assign(r.clone(), right));
+                r
+            } else {
+                right
+            };
 
         let arg = self.create_binary(Operation::new("_call_"), left, right);
         let lhs = self.create_tmp();
@@ -312,6 +359,51 @@ impl Block {
         }
     }
 
+    /*
+     * nested_statements returns, for each statement, whether it lies inside a branch or a
+     * loop: after a jump and before the later label it targets (skipped when the jump is
+     * taken), or after a label and up to a later jump back to it (a loop body and its
+     * condition). The other statements run once, in order, on every evaluation. This holds
+     * whatever the order of the jumps and labels, e.g. an if/else without the jump over its
+     * else part (`simd_branch` drops it, `translate_goto`), where counting labels against
+     * jumps would put later branches at depth 0. A jump to a missing label counts everything
+     * after it as nested.
+     */
+    fn nested_statements(stmts: &[Statement]) -> Vec<bool> {
+        let mut labels: HashMap<&str, usize> = HashMap::new();
+
+        for (i, s) in stmts.iter().enumerate() {
+            if let Statement::Label { label } = s {
+                labels.insert(label.as_str(), i);
+            }
+        }
+
+        // +1 where a nested range starts, -1 after it ends
+        let mut edges = vec![0i32; stmts.len() + 1];
+
+        for (i, s) in stmts.iter().enumerate() {
+            if let Statement::Branch { label } | Statement::BranchIf { label, .. } = s {
+                let (first, end) = match labels.get(label.as_str()) {
+                    Some(&j) if j > i => (i + 1, j),
+                    Some(&j) => (j + 1, i + 1),
+                    None => (i + 1, stmts.len()),
+                };
+                edges[first] += 1;
+                edges[end] -= 1;
+            }
+        }
+
+        let mut depth = 0;
+
+        edges[..stmts.len()]
+            .iter()
+            .map(|e| {
+                depth += e;
+                depth > 0
+            })
+            .collect()
+    }
+
     pub fn elimination_pass(&mut self) -> bool {
         if !self.config.cse() {
             return false;
@@ -323,30 +415,18 @@ impl Block {
         let mut hs: HashSet<u64> = HashSet::new(); // hash-value-set to find collision
         let mut cs: HashMap<u64, (Node, Node)> = HashMap::new(); // collision set as (lhs, rhs)
 
-        let mut depth: i32 = 0;
+        // only the statements outside branches and loops are searched
+        let nested = Self::nested_statements(&stmts);
 
-        for s in stmts.iter_mut() {
+        for (k, s) in stmts.iter_mut().enumerate() {
             match s {
-                Statement::Assign { rhs, .. } => {
-                    if depth == 0 {
-                        self.find_cse(&mut hs, &mut cs, rhs);
-                    }
+                Statement::Assign { rhs, .. } if !nested[k] => {
+                    self.find_cse(&mut hs, &mut cs, rhs);
                 }
-                Statement::Call { arg, .. } => {
-                    if depth == 0 {
-                        self.find_cse(&mut hs, &mut cs, arg);
-                    }
+                Statement::Call { arg, .. } if !nested[k] => {
+                    self.find_cse(&mut hs, &mut cs, arg);
                 }
-                Statement::Label { .. } => {
-                    // The logic here with depth works for Sum/Product
-                    // but needs improvement for general multi-block situations
-                    depth += 1;
-                }
-                Statement::Branch { .. } | Statement::BranchIf { .. } => {
-                    // assert!(depth > 0);
-                    depth -= 1;
-                }
-                Statement::LoadArgs { .. } => {}
+                _ => {}
             }
         }
 
@@ -360,9 +440,13 @@ impl Block {
 
         let mut ls: HashSet<u64> = HashSet::new(); // a set of common subexpression lhs which are added to self.stmts
 
-        for s in stmts {
+        // second-pass: only the statements outside branches and loops, where the first pass
+        // looked, are rewritten. A common subexpression is assigned at its first rewritten
+        // occurrence; inside a branch that assignment would not run when the branch is not
+        // taken, and the later occurrences would read an unset temporary.
+        for (k, s) in stmts.into_iter().enumerate() {
             match s {
-                Statement::Assign { lhs, rhs, topo } => {
+                Statement::Assign { lhs, rhs, topo } if !nested[k] => {
                     let rhs = self.rewrite_cse(&cs, &mut ls, rhs);
                     self.stmts.push(Statement::Assign { lhs, rhs, topo });
                 }
@@ -371,7 +455,7 @@ impl Block {
                     lhs,
                     arg,
                     num_args,
-                } => {
+                } if !nested[k] => {
                     let arg = self.rewrite_cse(&cs, &mut ls, arg);
                     self.stmts.push(Statement::Call {
                         op,
@@ -381,7 +465,6 @@ impl Block {
                     });
                 }
                 Statement::Label { label } => {
-                    // TODO: Just copying here, may need to change the logic
                     self.stmts.push(Statement::Label { label });
                 }
                 Statement::Branch { label } => {
@@ -392,13 +475,18 @@ impl Block {
                     label,
                     is_else,
                 } => {
-                    let cond = self.rewrite_cse(&cs, &mut ls, cond);
+                    let cond = if !nested[k] {
+                        self.rewrite_cse(&cs, &mut ls, cond)
+                    } else {
+                        cond
+                    };
                     self.stmts.push(Statement::BranchIf {
                         cond,
                         label,
                         is_else,
                     });
                 }
+                s @ (Statement::Assign { .. } | Statement::Call { .. }) => self.stmts.push(s),
                 Statement::LoadArgs { args } => {
                     self.stmts.push(Statement::LoadArgs { args });
                 }

@@ -466,6 +466,14 @@ pub struct IndirectTranslator {
     builder: Builder,
     slot_size: usize,
     arena_mode: bool,
+    external_calls: usize, // the number of external calls translated so far (their tags)
+    open_ifs: Vec<(usize, Node)>, // the if/else blocks entered: else label, `iszero` of the condition
+    // the SSA check of the first pass (`check_read`, `check_outputs`): the forward labels jumped
+    // to and not yet reached (their number is the branch depth), the labels reached, and the
+    // branch depth at which each Static was written
+    pending_labels: Vec<usize>,
+    labels_seen: HashSet<usize>,
+    written_at: HashMap<usize, usize>,
 }
 
 impl Composer for IndirectTranslator {
@@ -536,18 +544,22 @@ impl Composer for IndirectTranslator {
     }
 
     fn append_label(&mut self, id: usize) -> Result<()> {
+        self.labels_seen.insert(id);
+        self.pending_labels.retain(|&l| l != id);
         self.ssa.push(Instruction::Label(id));
         Ok(())
     }
 
     fn append_if_else(&mut self, cond: &Slot, id: usize) -> Result<()> {
         let cond = self.consume(cond)?;
+        self.jump_to(id);
         self.ssa.push(Instruction::IfElse(cond, id));
         Ok(())
     }
 
     fn append_goto(&mut self, id: usize) -> Result<()> {
         self.last_label = self.last_label.max(id);
+        self.jump_to(id);
         self.ssa.push(Instruction::Goto(id));
         Ok(())
     }
@@ -597,8 +609,9 @@ impl Composer for IndirectTranslator {
         false_val: &Slot,
     ) -> Result<()> {
         let cond = self.consume(cond)?;
-        let true_val = self.consume(true_val)?;
-        let false_val = self.consume(false_val)?;
+        // a join (a phi) merges the values of the two branches: they may have been written in them
+        let true_val = self.consume_unchecked(true_val)?;
+        let false_val = self.consume_unchecked(false_val)?;
         let lhs = self.produce(lhs)?;
         self.ssa
             .push(Instruction::Join(lhs, cond, true_val, false_val));
@@ -644,14 +657,67 @@ impl IndirectTranslator {
             builder,
             slot_size,
             arena_mode,
+            external_calls: 0,
+            open_ifs: Vec::new(),
+            pending_labels: Vec::new(),
+            labels_seen: HashSet::new(),
+            written_at: HashMap::new(),
         }
     }
 
     fn create_static(&mut self) -> Result<Slot> {
         let s = Slot::Static(self.count_statics);
         self.counts.insert(self.count_statics, 0);
+        self.written_at
+            .insert(self.count_statics, self.pending_labels.len());
         self.count_statics += 1;
         Ok(s)
+    }
+
+    /*
+     * The SSA check of the first pass. Every write gives the slot a new Static, and a read takes
+     * the slot's latest Static in program order, which is the value on every path only if that
+     * write is on every path. A value written inside a branch (between a jump and the forward
+     * label it targets) is therefore read only inside it, or merged by a `join`: Symbolica's
+     * evaluators are written so. A slot written in both branches and read after them, without a
+     * join, reads the else part's value on both paths, unwritten on the then path: the program
+     * compiled, and its results were wrong. The direct translator writes the slots themselves
+     * and takes such programs. A read at a smaller branch depth than its write is refused here,
+     * as is an output last written in a branch. (A then part's value read in the else part, at
+     * the same depth, is not detected.)
+     */
+    fn jump_to(&mut self, id: usize) {
+        // a jump back to a label already reached (a loop) opens no branch
+        if !self.labels_seen.contains(&id) {
+            self.pending_labels.push(id);
+        }
+    }
+
+    fn check_read(&self, slot: &Slot, s: usize) -> Result<()> {
+        let written = self.written_at.get(&s).copied().unwrap_or(0);
+        if written > self.pending_labels.len() {
+            return Err(anyhow!(
+                "{:?} is read after the branch that writes it without a join: the indirect \
+                 translator needs the values of an if/else merged by a join (or use direct = true)",
+                slot
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_outputs(&self) -> Result<()> {
+        for (idx, s) in self.outs.iter() {
+            if let Slot::Static(s) = s {
+                if self.written_at.get(s).copied().unwrap_or(0) > 0 {
+                    return Err(anyhow!(
+                        "Out({}) is last written in a branch: the indirect translator needs the \
+                         values of an if/else merged by a join into the output (or use direct = true)",
+                        idx
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Produces a new Static variable if needed.
@@ -679,6 +745,14 @@ impl IndirectTranslator {
     /// Consumes a slot.
     /// slot should be an RHS.
     fn consume(&mut self, slot: &Slot) -> Result<Slot> {
+        if let Some(Slot::Static(s)) = self.temps.get(slot) {
+            self.check_read(slot, *s)?;
+        }
+        self.consume_unchecked(slot)
+    }
+
+    /// `consume` without the SSA check: the branch values of a join.
+    fn consume_unchecked(&mut self, slot: &Slot) -> Result<Slot> {
         match slot {
             Slot::Temp(_) | Slot::Out(_) => {
                 if let Some(Slot::Static(s)) = self.temps.get(slot) {
@@ -724,6 +798,7 @@ impl IndirectTranslator {
 
     /// The second pass. It translates the SSA-form into a Symjit model.
     pub fn translate(&mut self) -> Result<(Program, HashSet<Loc>)> {
+        self.check_outputs()?;
         let ssa = std::mem::take(&mut self.ssa);
         self.cache = vec![None; self.count_statics];
 
@@ -1010,7 +1085,10 @@ impl IndirectTranslator {
             // This is a hack to prevent CSE for external call.
             // This will be replaced with a better implementation
             // in version 2.23.
-            let l = self.const_node(super::code::uniform());
+            // The tag is distinct per call and deterministic, so that the
+            // compiled (and saved) program does not change between runs.
+            self.external_calls += 1;
+            let l = self.const_node(self.external_calls as f64);
             let r = self.const_node(n as f64);
             let n = self.binary_node(op, l, r)?;
             // Important! To prevent call from separating from arguments setup.
@@ -1024,6 +1102,11 @@ impl IndirectTranslator {
     fn translate_label(&mut self, id: usize) -> Result<()> {
         let label = format!("L.{}", id);
         self.builder.block().add_label(&label);
+        // the else part of an open if/else starts here: its then part, where a goto uses its
+        // condition, has ended (and that of any if/else opened in it)
+        if let Some(k) = self.open_ifs.iter().rposition(|(l, _)| *l == id) {
+            self.open_ifs.truncate(k);
+        }
         Ok(())
     }
 
@@ -1031,14 +1114,27 @@ impl IndirectTranslator {
         let label = format!("L.{}", id);
         let cond = self.expr(cond, false);
         let if_clause = self.unary_node("iszero", cond)?;
-        self.builder.block().add_branch_if(if_clause, &label, true);
+        self.builder
+            .block()
+            .add_branch_if(if_clause.clone(), &label, true);
+        self.open_ifs.push((id, if_clause));
         Ok(())
     }
 
+    /*
+     * A goto ends the then part of an if/else (Symbolica's form) and jumps over its else
+     * part. With `simd_branch` a SIMD kernel runs the then part when any lane takes it, so
+     * the else part may still be needed by the other lanes: the jump is taken only when no
+     * lane has the condition zero (`branch_if` with `is_else` false jumps when the mask is
+     * zero in every lane). In the scalar kernel it is always taken, as the goto.
+     */
     fn translate_goto(&mut self, id: usize) -> Result<()> {
+        let label = format!("L.{}", id);
         if !self.config.simd_branch() || !self.config.symbolica() {
-            let label = format!("L.{}", id);
             self.builder.block().add_branch(&label);
+        } else if let Some((_, if_clause)) = self.open_ifs.last() {
+            let if_clause = if_clause.clone();
+            self.builder.block().add_branch_if(if_clause, &label, false);
         }
         Ok(())
     }

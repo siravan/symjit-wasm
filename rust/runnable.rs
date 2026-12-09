@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 
 use super::applet::Applet;
 use super::complexify::Complexifier;
+use super::mir as mir_mod;
 use super::config::Config;
 use super::generator::Generator;
 use super::mir::{CompiledMir, Mir};
@@ -29,6 +30,8 @@ pub struct Application {
     pub reals: HashSet<Loc>,
     /// the MIR before `Complexifier` (complex models), saved in `.sjb` files
     pub original: Option<Mir>,
+    /// Set by `complexify`: `save` writes the complexified MIR instead of `original`.
+    pub save_complexified: bool,
     pub params: Vec<f64>,
     pub first_state: usize,
     pub first_param: usize,
@@ -94,6 +97,7 @@ impl Application {
             bytecode,
             reals,
             original,
+            save_complexified: false,
             params,
             first_state,
             first_param,
@@ -115,6 +119,17 @@ impl Application {
     /// `ty = "bytecode"`.
     pub fn wasm(&self) -> Option<&[u8]> {
         self.wasm.as_deref()
+    }
+
+    /// Makes `save` write the complexified MIR (and sets `fast_complex = false`). A saved
+    /// complexified application cannot be loaded back (`load` refuses it); it is for readers
+    /// of the MIR. `original` keeps the MIR before complexification (`dump(.., "json")`).
+    pub fn complexify(&mut self) -> Result<()> {
+        if self.config.is_complex() {
+            self.config.set_fast_complex(false);
+            self.save_complexified = true;
+        }
+        Ok(())
     }
 
     /// Whether the module exports `fast`: one point per call, the states as arguments and
@@ -168,8 +183,20 @@ impl Application {
         Ok(CompiledMir::new(mir, mem, stack))
     }
 
-    /// Writes `what` to the file `name`: "wasm" (the module), "bytecode" (the MIR as text)
-    /// or "stats" (MIR statistics). Returns false if there is nothing to write.
+    /// this application as JSON (mir/json.rs) with `mir` as its MIR, in the file `name`
+    fn save_mir_json(&self, name: &str, mir: &Mir) -> bool {
+        let text = mir_mod::json::application_to_json(&self.prog, 0, mir, &self.reals)
+            .and_then(|value| Ok(serde_json::to_string(&value)?));
+        match text {
+            Ok(text) => std::fs::write(name, text).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Writes `what` to the file `name`: "wasm" (the module), "bytecode" (the MIR as text),
+    /// "stats" (MIR statistics), "json" (the application as JSON, with the MIR before
+    /// complexification) or "json-complex" (with the MIR of real operations the module runs).
+    /// Returns false if there is nothing to write.
     pub fn dump(&mut self, name: &str, what: &str) -> bool {
         match what {
             "wasm" | "scalar" => match &self.wasm {
@@ -185,6 +212,12 @@ impl Application {
                 self.bytecode.mir.print_stats(name, size);
                 true
             }
+            "json" => {
+                // the MIR before complexification; a real application has only one
+                let mir = self.original.as_ref().unwrap_or(&self.bytecode.mir);
+                self.save_mir_json(name, mir)
+            }
+            "json-complex" => self.save_mir_json(name, &self.bytecode.mir),
             _ => false,
         }
     }
@@ -232,6 +265,71 @@ impl Application {
         Ok((prog, reals, mir))
     }
 
+    /// A saved application (`.sjb`) as JSON (mir/json.rs: the "symjit-application" file), without
+    /// compiling it: `what` is "json" (with the MIR before complexification) or "json-complex"
+    /// (with the MIR of real operations). A saved complexified MIR has only "json-complex".
+    pub fn sjb_mir_json(stream: &mut impl Read, config: &Config, what: &str) -> Result<String> {
+        let (prog, reals, mir, mask) = Self::read_parts(stream, config)?;
+        let complex = prog.config().is_complex();
+
+        let mir = match what {
+            "json" if mir.code.is_complexified => {
+                return Err(anyhow!(
+                    "a complexified MIR has no MIR before complexification (\"json-complex\" only)"
+                ))
+            }
+            "json" => mir,
+            "json-complex" if mir.code.is_complexified => mir,
+            // as `with_mir` complexifies the MIR of a loaded application
+            "json-complex" if complex => {
+                Complexifier::new(&reals, prog.config().clone()).complexify(&mir)?
+            }
+            "json-complex" => mir,
+            _ => {
+                return Err(anyhow!(
+                    "`what` is \"json\" or \"json-complex\", not {:?}",
+                    what
+                ))
+            }
+        };
+
+        let value = mir_mod::json::application_to_json(&prog, mask, &mir, &reals)?;
+        Ok(serde_json::to_string(&value)?)
+    }
+
+    /// The application as JSON (mir/json.rs: the "symjit-application" file), with the MIR `save`
+    /// writes. `from_json` reads it back.
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(&self.save_json()?)?)
+    }
+
+    /// The application of a "symjit-application" file (`to_json`, `dump(.., "json")`, or
+    /// symjit's), compiled as `load` compiles a saved application; `config` supplies the
+    /// user-defined functions. A file with a complexified MIR cannot be read back.
+    pub fn from_json(text: &str, config: &Config) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        Self::load_json(&value, config, mir_mod::json::FORMAT_VERSION)
+    }
+
+    /// the MIR `save` writes: before complexification, unless `complexify` was called
+    fn saved_mir(&self) -> &Mir {
+        match &self.original {
+            Some(mir) if !self.save_complexified => mir,
+            _ => &self.bytecode.mir,
+        }
+    }
+
+    /// a loaded application from its parts (a saved application's or a JSON file's); the mask
+    /// of symjit's prepared machine-code kernels does not apply here
+    fn from_parts(prog: Program, reals: HashSet<Loc>, mir: Mir, _mask: usize) -> Result<Self> {
+        if mir.code.is_complexified {
+            return Err(anyhow!(
+                "sjb files with complexified IR cannot be read back."
+            ));
+        }
+        Application::with_mir(prog, reals, mir)
+    }
+
     // the parts of a saved application and the mask of its prepared kernels
     fn read_parts(
         stream: &mut impl Read,
@@ -270,12 +368,18 @@ fn save_reals(stream: &mut impl Write, reals: &HashSet<Loc>) -> Result<()> {
     let num_elems = reals.len() as u64;
     stream.write_all(&num_elems.to_le_bytes())?;
 
-    for r in reals.iter() {
-        let b: u64 = match r {
+    // sorted, so that the saved bytes do not depend on the iteration order of the HashSet
+    let mut codes: Vec<u64> = reals
+        .iter()
+        .map(|r| match r {
             Loc::Mem(idx) => 0x100000000 | (*idx as u64),
             Loc::Stack(idx) => 0x200000000 | (*idx as u64),
             Loc::Param(idx) => 0x300000000 | (*idx as u64),
-        };
+        })
+        .collect();
+    codes.sort_unstable();
+
+    for b in codes {
         stream.write_all(&b.to_le_bytes())?;
     }
 
@@ -319,19 +423,27 @@ impl Storage for Application {
         let mask: u64 = 0;
         stream.write_all(&mask.to_le_bytes())?;
 
-        match &self.original {
-            Some(mir) => mir.save(stream)?,
-            None => self.bytecode.mir.save(stream)?,
-        }
-
+        self.saved_mir().save(stream)?;
         save_reals(stream, &self.reals)?;
 
         Ok(())
     }
 
     fn load_with_version(stream: &mut impl Read, config: &Config, _version: usize) -> Result<Self> {
-        let (prog, reals, mir, _mask) = Self::read_parts(stream, config)?;
-        Application::with_mir(prog, reals, mir)
+        let (prog, reals, mir, mask) = Self::read_parts(stream, config)?;
+        Self::from_parts(prog, reals, mir, mask)
+    }
+
+    /// what `save` writes, as JSON (mir/json.rs): the "symjit-application" file
+    fn save_json(&self) -> Result<serde_json::Value> {
+        mir_mod::json::application_to_json(&self.prog, 0, self.saved_mir(), &self.reals)
+    }
+
+    /// the application of a "symjit-application" file, compiled as `load` compiles a saved one;
+    /// `version` is unused (the file says its own)
+    fn load_json(value: &serde_json::Value, config: &Config, _version: usize) -> Result<Self> {
+        let (prog, reals, mir, mask) = mir_mod::json::application_from_json(value, config)?;
+        Self::from_parts(prog, reals, mir, mask)
     }
 }
 

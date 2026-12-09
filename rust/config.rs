@@ -47,9 +47,8 @@ pub const DEBUG_INSTRUCTIONS: u32 = 0x2000_0000;
 pub const COROUTINES: u32 = 0x4000_0000;
 /// Range-safe complex division, abs, sqrt and negative integer powers (see `Config::stable_math`).
 pub const STABLE_MATH: u32 = 0x0800_0000;
-
-// remaining bits:
-// 0x8000_0000
+/// Calls subroutines through their `_ultra` entries (see `Config::ultra`).
+pub const ULTRA: u32 = 0x8000_0000;
 
 pub const SPILL_AREA: usize = 16;
 pub const ABI_AREA: usize = SPILL_AREA;
@@ -72,7 +71,7 @@ pub struct Config {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct ConfigToml {
+pub struct ConfigToml {
     ty: String,
     options: Options,
     debug: DebugOptions,
@@ -80,7 +79,7 @@ struct ConfigToml {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Options {
+pub struct Options {
     use_simd: bool,
     enable_simd512: bool,
     use_threads: bool,
@@ -102,11 +101,14 @@ struct Options {
     num_args: u32,
     coroutines: bool,
     stable_math: bool,
+    ultra: bool,
+    /// the direct arena's destination operation (two bits: 0 to 3)
+    direct_arena_operation: u8,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct DebugOptions {
+pub struct DebugOptions {
     bytecode: bool,
     scalar: bool,
     simd: bool,
@@ -173,6 +175,9 @@ impl std::fmt::Debug for Config {
         }
         if self.stable_math() {
             write!(f, "stable_math, ")?;
+        }
+        if self.ultra() {
+            write!(f, "ultra, ")?;
         }
         if self.debug_bytecode() {
             write!(f, "debug_bytecode, ")?;
@@ -278,6 +283,14 @@ impl Config {
         config.set_num_args(c.options.num_args);
         config.set_coroutines(c.options.coroutines);
         config.set_stable_math(c.options.stable_math);
+        config.set_ultra(c.options.ultra);
+        if c.options.direct_arena_operation > 1 {
+            return Err(anyhow!(
+                "direct_arena_operation = {}: 0 or 1",
+                c.options.direct_arena_operation
+            ));
+        }
+        config.set_direct_arena_operation(c.options.direct_arena_operation);
 
         config.set_debug_bytecode(c.debug.bytecode);
         config.set_debug_scalar(c.debug.scalar);
@@ -290,12 +303,38 @@ impl Config {
         Ok(config)
     }
 
-    pub fn to_toml(&self, path: &str) {
-        let ty = match self.ty {
+    /// the name of a compiler type, as `from_name` and symjit.toml spell it
+    fn ty_name(ty: &CompilerType) -> &'static str {
+        match ty {
             CompilerType::ByteCode => "bytecode",
             CompilerType::Wasm => "wasm",
         }
-        .into();
+    }
+
+    /// the name in the exact form (`to_exact_toml`, the JSON files): `native` for `Wasm`, as
+    /// `.sjb` files save it, so that symjit and this crate read each other's files
+    fn exact_ty_name(ty: &CompilerType) -> &'static str {
+        match ty {
+            CompilerType::ByteCode => "bytecode",
+            CompilerType::Wasm => "native",
+        }
+    }
+
+    /// a compiler type by name: the native types of symjit name the one backend here
+    fn ty_from_name(name: &str) -> Result<CompilerType> {
+        Ok(match name {
+            "bytecode" => CompilerType::ByteCode,
+            "wasm" | "native" | "amd" | "amd-avx" | "amd-sse" | "arm" | "riscv" | "debug" => {
+                CompilerType::Wasm
+            }
+            _ => return Err(anyhow!("invalid compiler type {:?}", name)),
+        })
+    }
+
+    /// The configuration as symjit.toml spells it, with the options in effect on this machine (the
+    /// getters: e.g. `use_simd` is false without AVX). `to_exact_toml` has the options as set.
+    pub fn to_config_toml(&self) -> ConfigToml {
+        let ty = Self::ty_name(&self.ty).into();
 
         let options: Options = Options {
             use_simd: self.use_simd(),
@@ -319,6 +358,8 @@ impl Config {
             direct_arena_identity_output: self.direct_arena_identity_output(),
             coroutines: self.coroutines(),
             stable_math: self.stable_math(),
+            ultra: self.ultra(),
+            direct_arena_operation: self.direct_arena_operation(),
         };
 
         let debug: DebugOptions = DebugOptions {
@@ -331,7 +372,122 @@ impl Config {
             lock: self.debug_lock(),
         };
 
-        let c: ConfigToml = ConfigToml { ty, options, debug };
+        ConfigToml { ty, options, debug }
+    }
+
+    /// The configuration as symjit.toml spells it, every option as set (each bit of `opt`, not the
+    /// getters, which say what is in effect on this machine), `stack_limit` and `num_args`:
+    /// `from_exact_toml` gives back the same configuration. The JSON form (`save_json`) writes it.
+    pub fn to_exact_toml(&self) -> ConfigToml {
+        let options = Options {
+            use_simd: self.test(USE_SIMD),
+            enable_simd512: self.test(ENABLE_SIMD512),
+            use_threads: self.test(USE_THREADS),
+            cse: self.test(CSE),
+            fastmath: self.test(FASTMATH),
+            complex: self.test(COMPLEX),
+            symbolica: self.test(SYMBOLICA),
+            simd_branch: self.test(SIMD_BRANCH),
+            compact: self.test(COMPACT),
+            compress: self.test(COMPRESS),
+            direct: self.test(DIRECT),
+            fast_complex: self.test(FAST_COMPLEX),
+            huge: self.test(HUGE),
+            parallel_mul: self.test(PARALLEL_MUL),
+            direct_arena: self.test(DIRECT_ARENA),
+            direct_arena_identity_output: self.test(DIRECT_ARENA_IDENTITY_OUTPUT),
+            opt_level: ((self.opt & OPT_LEVEL_MASK) >> OPT_LEVEL_SHIFT) as u8,
+            stack_limit: self.stack,
+            num_args: self.args,
+            coroutines: self.test(COROUTINES),
+            stable_math: self.test(STABLE_MATH),
+            ultra: self.test(ULTRA),
+            direct_arena_operation: self.direct_arena_operation(),
+        };
+
+        let debug = DebugOptions {
+            bytecode: self.test(DEBUG_BYTECODE),
+            scalar: self.test(DEBUG_SCALAR),
+            simd: self.test(DEBUG_SIMD),
+            stats: self.test(DEBUG_STATS),
+            topology: self.test(DEBUG_TOPOLOGY),
+            lock: self.test(DEBUG_LOCK),
+            instructions: self.test(DEBUG_INSTRUCTIONS),
+        };
+
+        ConfigToml {
+            ty: Self::exact_ty_name(&self.ty).into(),
+            options,
+            debug,
+        }
+    }
+
+    /// The configuration `to_exact_toml` wrote, bit for bit, with the defined functions of `df`.
+    /// Unlike `from_toml` (a user's symjit.toml), every option is taken as it is, and the stack
+    /// limit and argument count are not clamped.
+    pub fn from_exact_toml(c: &ConfigToml, df: Option<Arc<Defuns>>) -> Result<Config> {
+        let o = &c.options;
+        let d = &c.debug;
+
+        if o.opt_level as u32 > OPT_LEVEL_MASK >> OPT_LEVEL_SHIFT {
+            return Err(anyhow!("opt_level = {}: at most 15", o.opt_level));
+        }
+
+        let operation_max = DIRECT_ARENA_OPERATION_MASK >> DIRECT_ARENA_OPERATION_SHIFT;
+        if o.direct_arena_operation as u32 > operation_max {
+            return Err(anyhow!(
+                "direct_arena_operation = {}: at most {}",
+                o.direct_arena_operation,
+                operation_max
+            ));
+        }
+
+        let flags = [
+            (o.use_simd, USE_SIMD),
+            (o.use_threads, USE_THREADS),
+            (o.cse, CSE),
+            (o.fastmath, FASTMATH),
+            (o.enable_simd512, ENABLE_SIMD512),
+            (o.complex, COMPLEX),
+            (o.symbolica, SYMBOLICA),
+            (o.simd_branch, SIMD_BRANCH),
+            (o.compact, COMPACT),
+            (o.compress, COMPRESS),
+            (o.direct, DIRECT),
+            (o.fast_complex, FAST_COMPLEX),
+            (d.bytecode, DEBUG_BYTECODE),
+            (d.scalar, DEBUG_SCALAR),
+            (d.simd, DEBUG_SIMD),
+            (d.stats, DEBUG_STATS),
+            (o.huge, HUGE),
+            (o.parallel_mul, PARALLEL_MUL),
+            (o.direct_arena, DIRECT_ARENA),
+            (o.direct_arena_identity_output, DIRECT_ARENA_IDENTITY_OUTPUT),
+            (d.lock, DEBUG_LOCK),
+            (o.stable_math, STABLE_MATH),
+            (d.topology, DEBUG_TOPOLOGY),
+            (d.instructions, DEBUG_INSTRUCTIONS),
+            (o.coroutines, COROUTINES),
+            (o.ultra, ULTRA),
+        ];
+
+        let mut opt = flags
+            .iter()
+            .fold(0u32, |opt, (on, bit)| if *on { opt | bit } else { opt });
+        opt |= (o.opt_level as u32) << OPT_LEVEL_SHIFT;
+        opt |= (o.direct_arena_operation as u32) << DIRECT_ARENA_OPERATION_SHIFT;
+
+        Ok(Config {
+            opt,
+            ty: Self::ty_from_name(&c.ty)?,
+            df,
+            stack: o.stack_limit,
+            args: o.num_args,
+        })
+    }
+
+    pub fn to_toml(&self, path: &str) {
+        let c = self.to_config_toml();
         let toml = toml::to_string(&c).unwrap();
         let _ = std::fs::write(path, toml);
     }
@@ -424,6 +580,12 @@ impl Config {
     /// exact, so results in the normal range keep the bits of the default code.
     pub fn stable_math(&self) -> bool {
         self.test(STABLE_MATH)
+    }
+
+    /// Calls subroutines through their `_ultra` entries, which take the first arguments packed
+    /// (independent of `opt_level`). The SSE backend has no `_ultra` entries.
+    pub fn ultra(&self) -> bool {
+        self.test(ULTRA)
     }
 
     /// Uses pointer descriptors for scalar inputs to a direct arena application.
@@ -682,6 +844,13 @@ impl Config {
         }
     }
 
+    /// Enables the `_ultra` subroutine calls (see `ultra`).
+    pub fn set_ultra(&mut self, enabled: bool) {
+        if !self.debug_lock() {
+            self.opt = (self.opt & !ULTRA) | if enabled { ULTRA } else { 0 };
+        }
+    }
+
     /// Enables the direct arena scalar-input ABI.
     pub fn set_direct_arena(&mut self, enabled: bool) {
         self.opt = (self.opt & !DIRECT_ARENA) | if enabled { DIRECT_ARENA } else { 0 };
@@ -820,6 +989,9 @@ impl Config {
             "stable_math" => {
                 self.set_stable_math(val.parse::<bool>()?);
             }
+            "ultra" => {
+                self.set_ultra(val.parse::<bool>()?);
+            }
             "opt_level" => {
                 self.set_opt_level(val.parse::<u8>()?);
             }
@@ -862,9 +1034,21 @@ impl Default for Config {
             Err(_) => "symjit.toml".into(),
         };
 
-        // (a browser has no file system: `exists` fails there)
-        if std::fs::exists(&toml).unwrap_or(false) {
-            Self::from_toml(&toml, 0).unwrap()
+        // A file that cannot be read or parsed (e.g. an unrelated `symjit.toml` in the working
+        // directory) is reported and ignored: panicking here would abort every caller, including
+        // loads of valid saved applications. A path whose existence cannot be checked (a browser
+        // has no file system: `exists` fails there) is ignored silently.
+        let configured = match std::fs::exists(&toml) {
+            Ok(true) => Self::from_toml(&toml, 0).map(Some),
+            _ => Ok(None),
+        }
+        .unwrap_or_else(|error| {
+            eprintln!("warning: ignoring SymJIT configuration file {toml}: {error}");
+            None
+        });
+
+        if let Some(config) = configured {
+            config
         } else {
             Config::new(
                 CompilerType::Wasm,
@@ -1056,5 +1240,16 @@ impl Storage for Config {
             stack,
             args,
         })
+    }
+
+    /// the configuration as symjit.toml spells it, every option as set (`to_exact_toml`)
+    fn save_json(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(self.to_exact_toml())?)
+    }
+
+    /// the configuration `save_json` wrote; the defined functions are `config`'s
+    fn load_json(value: &serde_json::Value, config: &Self, _version: usize) -> Result<Self> {
+        let c: ConfigToml = serde_json::from_value(value.clone())?;
+        Self::from_exact_toml(&c, config.df.clone())
     }
 }
