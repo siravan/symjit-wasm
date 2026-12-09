@@ -6,8 +6,8 @@ authors = ["Shahriar Iravanian <siravan@svtsim.com>"]
 license = "MIT"
 description = "symjit's compiler with WebAssembly as its only backend; itself compilable to WebAssembly"
 readme = "README.md"
-repository = "https://github.com/siravan/symjit"
-keywords = ["compiler", "webassembly", "computer algebra system"]
+repository = "https://github.com/siravan/symjit-wasm"
+keywords = ["compiler", "webassembly", "jit"]
 categories = ["compilers", "mathematics", "wasm"]
 
 [dependencies]
