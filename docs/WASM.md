@@ -35,7 +35,10 @@ All of symjit's front ends produce modules:
   configuration's extended options (`Config::opt_ext`) and the kind of each function it calls
   (`Config::call_kind`): `unary`, `binary`, `unary_complex`, `binary_complex` (imported here),
   `builtin`, `self`, and symjit's `sliced` and `applet`, which a module cannot call. Loading checks
-  them against the `Defuns` given: a missing function or one of another kind is an error.
+  them against the `Defuns` given: a missing function or one of another kind is an error. Since
+  0.2.2 (with symjit 2.29.5) the body follows its length and ends with an FNV-1a checksum,
+  checked before parsing; the MIR is decoded strictly (an undecodable instruction is an error
+  instead of the end of the program).
 
 Symbolica instructions with a loop (a backward `goto` whose temporaries carry values from one
 iteration to the next) need the direct translator (`Config::set_direct`, option bit 0x4000,

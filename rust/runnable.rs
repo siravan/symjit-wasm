@@ -380,6 +380,9 @@ impl Application {
     pub fn sjb_producer(stream: &mut impl Read) -> Result<(usize, String)> {
         let version = Self::read_header(stream)?;
         let producer = if version >= 5 {
+            // after the body's length
+            let mut bytes = [0u8; 8];
+            stream.read_exact(&mut bytes)?;
             super::strings::read(stream)?
         } else {
             String::new()
@@ -501,9 +504,29 @@ impl Application {
     // the parts of a saved application: the program, its reals, its MIR, the mask of its
     // prepared kernels, and (version 5) the library that wrote it and its call table
     fn read_parts(stream: &mut impl Read, config: &Config) -> Result<SavedParts> {
-        let mut bytes: [u8; 8] = [0; 8];
-
         let version = Self::read_header(stream)?;
+
+        if version < 5 {
+            return Self::read_body(stream, config, version);
+        }
+
+        // version 5: the length of the body, the body, and the checksum of everything before it,
+        // checked before the body is parsed
+        let body = read_checked_body(stream, version)?;
+        let mut rest = &body[..];
+        let parts = Self::read_body(&mut rest, config, version)?;
+        if !rest.is_empty() {
+            return Err(anyhow!(
+                "{} bytes after the saved application's calls",
+                rest.len()
+            ));
+        }
+        Ok(parts)
+    }
+
+    // the parts after the header (version 5: the body, without its length and checksum)
+    fn read_body(stream: &mut impl Read, config: &Config, version: usize) -> Result<SavedParts> {
+        let mut bytes: [u8; 8] = [0; 8];
 
         let producer = if version >= 5 {
             super::strings::read(stream)?
@@ -544,6 +567,68 @@ impl Application {
             calls,
         })
     }
+}
+
+/// FNV-1a (64 bits) of the bytes of `chunks`, in order: the checksum of saved applications
+/// (version 5, as symjit's), against corruption (not a cryptographic hash)
+pub fn fnv1a64(chunks: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for chunk in chunks {
+        for b in chunk.iter() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// the header (magic number, version), the body's length, the body and the checksum of a saved
+/// application (version 5)
+fn write_checked(stream: &mut impl Write, magic: u64, version: u64, body: &[u8]) -> Result<()> {
+    let mut head = Vec::with_capacity(24);
+    head.extend_from_slice(&magic.to_le_bytes());
+    head.extend_from_slice(&version.to_le_bytes());
+    head.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    let sum = fnv1a64(&[&head, body]);
+    stream.write_all(&head)?;
+    stream.write_all(body)?;
+    stream.write_all(&sum.to_le_bytes())?;
+    Ok(())
+}
+
+/// The body of a saved application of version 5, after its header (magic number and version,
+/// already read): its length, the body and the checksum, which must match. The body is read in
+/// chunks, so that a corrupt length fails at the end of the file instead of allocating it.
+fn read_checked_body(stream: &mut impl Read, version: usize) -> Result<Vec<u8>> {
+    let mut bytes = [0u8; 8];
+    stream.read_exact(&mut bytes)?;
+    let len = u64::from_le_bytes(bytes);
+
+    let mut body: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 65536];
+    while (body.len() as u64) < len {
+        let n = (len - body.len() as u64).min(chunk.len() as u64) as usize;
+        stream
+            .read_exact(&mut chunk[..n])
+            .map_err(|_| anyhow!("the saved application is truncated"))?;
+        body.extend_from_slice(&chunk[..n]);
+    }
+
+    stream
+        .read_exact(&mut bytes)
+        .map_err(|_| anyhow!("the saved application is truncated (no checksum)"))?;
+    let head: Vec<u8> = [
+        Application::MAGIC.to_le_bytes(),
+        (version as u64).to_le_bytes(),
+        len.to_le_bytes(),
+    ]
+    .concat();
+    if fnv1a64(&[&head, &body]) != u64::from_le_bytes(bytes) {
+        return Err(anyhow!(
+            "the saved application is corrupt (its checksum does not match)"
+        ));
+    }
+    Ok(body)
 }
 
 fn save_reals(stream: &mut impl Write, reals: &HashSet<Loc>) -> Result<()> {
@@ -593,29 +678,30 @@ fn load_reals(stream: &mut impl Read) -> Result<HashSet<Loc>> {
 }
 
 impl Storage for Application {
+    /// Writes the saved application (`.sjb` version 5, as symjit does): the magic number, the
+    /// version, the length of the body, the body (the producer, the program, the prepared kernels,
+    /// the MIR, the reals and the calls) and an FNV-1a checksum of everything before it.
     fn save(&self, stream: &mut impl Write) -> Result<()> {
-        stream.write_all(&Self::MAGIC.to_le_bytes())?;
+        let mut body: Vec<u8> = Vec::new();
+        super::strings::write(&mut body, Self::PRODUCER)?;
 
-        stream.write_all(&(Self::SJB_VERSION as u64).to_le_bytes())?;
-        super::strings::write(stream, Self::PRODUCER)?;
-
-        self.prog.save(stream)?;
+        self.prog.save(&mut body)?;
 
         // the mask of the prepared machine-code kernels: none here
         let mask: u64 = 0;
-        stream.write_all(&mask.to_le_bytes())?;
+        body.write_all(&mask.to_le_bytes())?;
 
-        self.saved_mir().save(stream)?;
-        save_reals(stream, &self.reals)?;
+        self.saved_mir().save(&mut body)?;
+        save_reals(&mut body, &self.reals)?;
 
         let calls = Self::call_table(&self.prog);
-        stream.write_all(&(calls.len() as u64).to_le_bytes())?;
+        body.write_all(&(calls.len() as u64).to_le_bytes())?;
         for (name, kind) in &calls {
-            super::strings::write(stream, name)?;
-            super::strings::write(stream, kind)?;
+            super::strings::write(&mut body, name)?;
+            super::strings::write(&mut body, kind)?;
         }
 
-        Ok(())
+        write_checked(stream, Self::MAGIC, Self::SJB_VERSION as u64, &body)
     }
 
     fn load_with_version(stream: &mut impl Read, config: &Config, _version: usize) -> Result<Self> {
@@ -675,11 +761,16 @@ mod tests {
         app.save(&mut bytes).unwrap();
         assert_eq!(bytes[..8], Application::MAGIC.to_le_bytes());
         assert_eq!(bytes[8..16], 5u64.to_le_bytes());
+        // the body's length, the body, the checksum
+        let len = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), 24 + len + 8);
+        let sum = fnv1a64(&[&bytes[..24 + len]]);
+        assert_eq!(bytes[24 + len..], sum.to_le_bytes());
         // the producer, a short string (its length, then its bytes)
-        let n = 1 + bytes[16] as usize;
-        assert_eq!(&bytes[17..16 + n], Application::PRODUCER.as_bytes());
+        let n = 1 + bytes[24] as usize;
+        assert_eq!(&bytes[25..24 + n], Application::PRODUCER.as_bytes());
         // the Program header, then the Config: its magic, the options with the type (native)
-        let c = 16 + n + 8;
+        let c = 24 + n + 8;
         assert_eq!(bytes[c..c + 8], 0x802c3c77c7422e70u64.to_le_bytes());
         assert_eq!(bytes[c + 12..c + 16], [0, 0, 0, 0]);
         // the stack limit, the argument count and the extended options, as u64
