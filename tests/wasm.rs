@@ -932,3 +932,53 @@ fn loops_in_direct_mode() {
         assert_eq!(obs, reference);
     }
 }
+
+/// Calls with swapped or equal arguments are not merged by CSE (`Node::hash_call`): the call
+/// cache's key was `hash(left) ^ (hash(right) + 1)`, which merged `f(x, y)` with `f(y, x)`
+/// whenever both hashes were even, and `f(x, x)` with `f(y, y)` half the time.
+#[test]
+fn cse_keeps_calls_with_swapped_arguments_apart() {
+    const N: usize = 4;
+    let mut rows = Vec::new();
+    for i in 0..N {
+        for j in 0..N {
+            let o = 2 * (N * i + j);
+            rows.push(format!("('powf', ('out', {}), ('param', {}), ('param', {}), False)", o, i, j));
+            rows.push(format!(
+                "('fun', ('out', {}), atan2, [], [('param', {}), ('param', {})], False)",
+                o + 1,
+                i,
+                j
+            ));
+        }
+    }
+    let text = format!("([{}], 0, [])", rows.join(", "));
+    let inputs: Vec<Vec<f64>> = vec![vec![2.0, 3.0, 1.5, 0.5], vec![0.75, 5.0, 2.5, 1.25]];
+    let want: Vec<Vec<f64>> = inputs
+        .iter()
+        .map(|p| {
+            (0..N)
+                .flat_map(|i| (0..N).flat_map(move |j| [p[i].powf(p[j]), p[i].atan2(p[j])]))
+                .collect()
+        })
+        .collect();
+    let d = dir("cse_calls");
+    for opt_level in [0, 1, 2, 3] {
+        let mut app = translate(&text, symbolica_opt(opt_level, false), None);
+        let interpreted: Vec<Vec<f64>> = inputs
+            .iter()
+            .map(|p| {
+                let mut outs = vec![0.0; 2 * N * N];
+                app.interpret(p, &mut outs);
+                outs
+            })
+            .collect();
+        close(&interpreted, &want, 1e-14);
+        let module = write_module(&d, &format!("calls{}", opt_level), app.wasm().unwrap());
+        for kind in ["evaluate", "matrix"] {
+            if let Some(obs) = run(&module, kind, &inputs, json!({})) {
+                close(&obs, &want, 1e-14);
+            }
+        }
+    }
+}
