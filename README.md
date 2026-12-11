@@ -17,7 +17,10 @@ Based on [symjit](https://github.com/siravan/symjit) 2.29.5, with the WebAssembl
 * `Applet` is a light struct: the module and the shape of its calls (`Application::seal`);
 * `Defuns` declares user-defined functions, which the module imports from its host;
 * `.sjb` files are read and written as before, with 64-bit fields on 32-bit targets too, and
-  so are symjit's JSON application files (`to_json`, `from_json`);
+  so are symjit's JSON application files (`to_json`, `from_json`); since 0.2.1 (symjit 2.29.5's
+  `.sjb` version 5 and JSON format 2) a file records the library that wrote it and the kind of
+  every function it calls, and loading refuses a file whose functions the configuration does not
+  define as that kind (e.g. symjit's sliced functions, which a module cannot import);
 * the C interface (`rust/sympy.rs`, used by the compiler in the browser) is behind the feature
   `sympy`, off by default.
 

@@ -30,7 +30,12 @@ All of symjit's front ends produce modules:
   in the text form of `export_instructions`);
 * `Composer` programs;
 * saved applications (`Application::load` of a `.sjb` file, from symjit 2.22 on or from this
-  crate; the files are exchanged with symjit both ways).
+  crate; the files are exchanged with symjit both ways). From version 5 (symjit 2.29.5, this
+  crate 0.2.1) a file names its writer (`Application::PRODUCER`, `sjb_producer`), holds the
+  configuration's extended options (`Config::opt_ext`) and the kind of each function it calls
+  (`Config::call_kind`): `unary`, `binary`, `unary_complex`, `binary_complex` (imported here),
+  `builtin`, `self`, and symjit's `sliced` and `applet`, which a module cannot call. Loading checks
+  them against the `Defuns` given: a missing function or one of another kind is an error.
 
 Symbolica instructions with a loop (a backward `goto` whose temporaries carry values from one
 iteration to the next) need the direct translator (`Config::set_direct`, option bit 0x4000,

@@ -681,13 +681,14 @@ fn json_files_are_exchanged_with_symjit() {
         assert_eq!(bits(&obs), bits(&reference));
     }
 
-    // written here: symjit's file but for the writer's version and the prepared machine-code
+    // written here: symjit's file but for the writer (version, producer) and the prepared machine-code
     // kernels (none here); read back to the same module and by symjit
     let ours = app.to_json().unwrap();
     let strip = |text: &str| {
         let mut v: Value = serde_json::from_str(text).unwrap();
         let o = v.as_object_mut().unwrap();
         o.remove("symjit_version");
+        o.remove("producer");
         o.remove("prepared");
         v
     };

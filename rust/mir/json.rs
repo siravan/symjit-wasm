@@ -43,12 +43,13 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::super::config::Config;
 use super::super::model::Program;
+use super::super::runnable::SavedParts;
 use super::super::symbol::Loc;
 use super::super::utils::Storage;
 use super::{Instruction, Mir};
 
 pub const FORMAT: &str = "symjit-application";
-pub const FORMAT_VERSION: usize = 1;
+pub const FORMAT_VERSION: usize = 2;
 
 /// a double as its bit pattern, "0x" and 16 hex digits
 pub fn const_bits(x: f64) -> String {
@@ -136,6 +137,8 @@ pub fn application_to_json(
     mask: usize,
     mir: &Mir,
     reals: &HashSet<Loc>,
+    producer: &str,
+    calls: &[(String, String)],
 ) -> Result<Value> {
     let mut reals: Vec<Loc> = reals.iter().copied().collect();
     reals.sort_by_key(loc_key);
@@ -144,6 +147,8 @@ pub fn application_to_json(
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
         "symjit_version": env!("CARGO_PKG_VERSION"),
+        "producer": producer,
+        "calls": calls.iter().cloned().collect::<BTreeMap<String, String>>(),
         "program": prog.save_json()?,
         "prepared": {
             "compiled": mask & 1 != 0,
@@ -157,10 +162,7 @@ pub fn application_to_json(
 
 /// the parts of an application's file (`Application::load_json`): its program, the reals, the MIR
 /// and the mask of the kernels to prepare
-pub fn application_from_json(
-    value: &Value,
-    config: &Config,
-) -> Result<(Program, HashSet<Loc>, Mir, usize)> {
+pub(crate) fn application_from_json(value: &Value, config: &Config) -> Result<SavedParts> {
     if value.get("format").and_then(Value::as_str) != Some(FORMAT) {
         return Err(anyhow!("not a {} file", FORMAT));
     }
@@ -193,5 +195,29 @@ pub fn application_from_json(
         }
     }
 
-    Ok((prog, reals.into_iter().collect(), mir, mask))
+    // format 2: the library that wrote the file and the kinds of the functions it calls
+    let producer = match value.get("producer") {
+        Some(p) => p
+            .as_str()
+            .ok_or_else(|| anyhow!("producer is not a string"))?
+            .to_string(),
+        None => String::new(),
+    };
+    let calls = match value.get("calls") {
+        Some(c) if version >= 2 => {
+            let map: BTreeMap<String, String> =
+                serde_json::from_value(c.clone()).map_err(|e| anyhow!("calls: {}", e))?;
+            Some(map.into_iter().collect())
+        }
+        _ => None,
+    };
+
+    Ok(SavedParts {
+        prog,
+        reals: reals.into_iter().collect(),
+        mir,
+        mask,
+        producer,
+        calls,
+    })
 }

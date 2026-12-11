@@ -185,8 +185,15 @@ impl Application {
 
     /// this application as JSON (mir/json.rs) with `mir` as its MIR, in the file `name`
     fn save_mir_json(&self, name: &str, mir: &Mir) -> bool {
-        let text = mir_mod::json::application_to_json(&self.prog, 0, mir, &self.reals)
-            .and_then(|value| Ok(serde_json::to_string(&value)?));
+        let text = mir_mod::json::application_to_json(
+            &self.prog,
+            0,
+            mir,
+            &self.reals,
+            Self::PRODUCER,
+            &Self::call_table(&self.prog),
+        )
+        .and_then(|value| Ok(serde_json::to_string(&value)?));
         match text {
             Ok(text) => std::fs::write(name, text).is_ok(),
             Err(_) => false,
@@ -248,6 +255,109 @@ impl Application {
 
     const MAGIC: u64 = 0x40568795410d08e9;
 
+    /// The version of the saved application (`.sjb`) `save` writes, symjit's. Version 5 (symjit
+    /// 2.29.5) adds the library that wrote it (`PRODUCER`), the configuration's extended options
+    /// and the kind of every function the program calls (`Config::call_kind`), which `load` checks
+    /// against its configuration's functions.
+    pub const SJB_VERSION: usize = 5;
+
+    /// The library and version that write saved applications: `symjit-wasm 0.2.1`. (symjit writes
+    /// `symjit 2.29.5` and so on.)
+    pub const PRODUCER: &'static str = concat!("symjit-wasm ", env!("CARGO_PKG_VERSION"));
+
+    /// The calls of a program with their kinds (`Config::call_kind`), sorted by name: what a
+    /// saved application records (version 5).
+    fn call_table(prog: &Program) -> Vec<(String, String)> {
+        let config = prog.config();
+        let mut calls: Vec<(String, String)> = prog
+            .builder
+            .ft
+            .iter()
+            .map(|name| (name.clone(), config.call_kind(name).to_string()))
+            .collect();
+        calls.sort();
+        calls
+    }
+
+    /// Checks the calls of a loaded program against its configuration's functions (the
+    /// `Defuns` of the configuration passed to `load`): every function a saved application calls
+    /// must be defined, as the same kind of function it was compiled for. symjit's sliced
+    /// functions and applets take their arguments in memory, which a module cannot pass to an
+    /// imported function: a file of symjit that calls them is refused. `calls` is the saved table
+    /// (version 5), or None for older files, which are checked for undefined functions only.
+    fn check_calls(
+        prog: &Program,
+        calls: Option<&[(String, String)]>,
+        producer: &str,
+    ) -> Result<()> {
+        let config = prog.config();
+        let by = if producer.is_empty() {
+            String::new()
+        } else {
+            format!(" (written by {})", producer)
+        };
+
+        let Some(calls) = calls else {
+            let mut names: Vec<&String> = prog.builder.ft.iter().collect();
+            names.sort();
+            for name in names {
+                if config.call_kind(name) == "undefined" {
+                    return Err(anyhow!(
+                        "the saved application{} calls `{}`, which is neither a function of \
+                         symjit nor defined by the configuration (Defuns)",
+                        by,
+                        name
+                    ));
+                }
+            }
+            return Ok(());
+        };
+
+        for (name, saved) in calls {
+            let now = config.call_kind(name);
+            if now == saved {
+                continue;
+            }
+            return Err(if saved == "builtin" {
+                anyhow!(
+                    "the saved application{} calls symjit's function `{}`, but the \
+                     configuration defines a user function of that name ({})",
+                    by,
+                    name,
+                    now
+                )
+            } else if saved == "sliced" || saved == "applet" {
+                anyhow!(
+                    "the saved application{} calls `{}` as a {} function (arguments in memory), \
+                     which a WebAssembly module cannot call: only unary and binary functions \
+                     are imported",
+                    by,
+                    name,
+                    saved
+                )
+            } else if now == "undefined" || now == "builtin" {
+                anyhow!(
+                    "the saved application{} calls the user function `{}` ({}), which the \
+                     configuration does not define (Defuns)",
+                    by,
+                    name,
+                    saved
+                )
+            } else {
+                anyhow!(
+                    "the saved application{} was compiled for `{}` as a {} function, but the \
+                     configuration defines it as a {} function",
+                    by,
+                    name,
+                    saved,
+                    now
+                )
+            });
+        }
+
+        Ok(())
+    }
+
     /// Loads a saved application (`.sjb`, from symjit 2.22 on or this crate) and compiles it
     /// into a module; `config` supplies the user-defined functions.
     pub fn load(stream: &mut impl Read, config: &Config) -> Result<Self> {
@@ -261,15 +371,34 @@ impl Application {
         stream: &mut impl Read,
         config: &Config,
     ) -> Result<(Program, HashSet<Loc>, Mir)> {
-        let (prog, reals, mir, _mask) = Self::read_parts(stream, config)?;
-        Ok((prog, reals, mir))
+        let parts = Self::read_parts(stream, config)?;
+        Ok((parts.prog, parts.reals, parts.mir))
+    }
+
+    /// The version of a saved application (`.sjb`) and the library that wrote it (empty before
+    /// version 5), read from the start of the file.
+    pub fn sjb_producer(stream: &mut impl Read) -> Result<(usize, String)> {
+        let version = Self::read_header(stream)?;
+        let producer = if version >= 5 {
+            super::strings::read(stream)?
+        } else {
+            String::new()
+        };
+        Ok((version, producer))
     }
 
     /// A saved application (`.sjb`) as JSON (mir/json.rs: the "symjit-application" file), without
     /// compiling it: `what` is "json" (with the MIR before complexification) or "json-complex"
     /// (with the MIR of real operations). A saved complexified MIR has only "json-complex".
     pub fn sjb_mir_json(stream: &mut impl Read, config: &Config, what: &str) -> Result<String> {
-        let (prog, reals, mir, mask) = Self::read_parts(stream, config)?;
+        let SavedParts {
+            prog,
+            reals,
+            mir,
+            mask,
+            producer,
+            calls,
+        } = Self::read_parts(stream, config)?;
         let complex = prog.config().is_complex();
 
         let mir = match what {
@@ -293,7 +422,15 @@ impl Application {
             }
         };
 
-        let value = mir_mod::json::application_to_json(&prog, mask, &mir, &reals)?;
+        // the file's own producer and call table (computed for a file older than version 5)
+        let producer = if producer.is_empty() {
+            Self::PRODUCER.to_string()
+        } else {
+            producer
+        };
+        let calls = calls.unwrap_or_else(|| Self::call_table(&prog));
+        let value =
+            mir_mod::json::application_to_json(&prog, mask, &mir, &reals, &producer, &calls)?;
         Ok(serde_json::to_string(&value)?)
     }
 
@@ -330,11 +467,8 @@ impl Application {
         Application::with_mir(prog, reals, mir)
     }
 
-    // the parts of a saved application and the mask of its prepared kernels
-    fn read_parts(
-        stream: &mut impl Read,
-        config: &Config,
-    ) -> Result<(Program, HashSet<Loc>, Mir, usize)> {
+    // the magic number and the version of a saved application
+    fn read_header(stream: &mut impl Read) -> Result<usize> {
         let mut bytes: [u8; 8] = [0; 8];
 
         stream.read_exact(&mut bytes)?;
@@ -345,11 +479,37 @@ impl Application {
 
         stream.read_exact(&mut bytes)?;
 
-        let version = u64::from_le_bytes(bytes) as usize;
+        let version = u64::from_le_bytes(bytes);
 
         if version < 3 {
             return Err(anyhow!("invalid sjb version"));
         }
+
+        if version > Self::SJB_VERSION as u64 {
+            return Err(anyhow!(
+                "sjb version {} was written by a newer symjit (this library, {}, reads versions \
+                 3 to {})",
+                version,
+                Self::PRODUCER,
+                Self::SJB_VERSION
+            ));
+        }
+
+        Ok(version as usize)
+    }
+
+    // the parts of a saved application: the program, its reals, its MIR, the mask of its
+    // prepared kernels, and (version 5) the library that wrote it and its call table
+    fn read_parts(stream: &mut impl Read, config: &Config) -> Result<SavedParts> {
+        let mut bytes: [u8; 8] = [0; 8];
+
+        let version = Self::read_header(stream)?;
+
+        let producer = if version >= 5 {
+            super::strings::read(stream)?
+        } else {
+            String::new()
+        };
 
         let prog = Program::load_with_version(stream, config, version)?;
 
@@ -360,7 +520,29 @@ impl Application {
 
         let reals = load_reals(stream)?;
 
-        Ok((prog, reals, mir, mask))
+        let calls = if version >= 5 {
+            stream.read_exact(&mut bytes)?;
+            let n = u64::from_le_bytes(bytes);
+            // the entries are read one by one: a corrupt count fails at the end of the file
+            let mut calls = Vec::new();
+            for _ in 0..n {
+                let name = super::strings::read(stream)?;
+                let kind = super::strings::read(stream)?;
+                calls.push((name, kind));
+            }
+            Some(calls)
+        } else {
+            None
+        };
+
+        Ok(SavedParts {
+            prog,
+            reals,
+            mir,
+            mask,
+            producer,
+            calls,
+        })
     }
 }
 
@@ -414,8 +596,8 @@ impl Storage for Application {
     fn save(&self, stream: &mut impl Write) -> Result<()> {
         stream.write_all(&Self::MAGIC.to_le_bytes())?;
 
-        let version: u64 = 4;
-        stream.write_all(&version.to_le_bytes())?;
+        stream.write_all(&(Self::SJB_VERSION as u64).to_le_bytes())?;
+        super::strings::write(stream, Self::PRODUCER)?;
 
         self.prog.save(stream)?;
 
@@ -426,25 +608,54 @@ impl Storage for Application {
         self.saved_mir().save(stream)?;
         save_reals(stream, &self.reals)?;
 
+        let calls = Self::call_table(&self.prog);
+        stream.write_all(&(calls.len() as u64).to_le_bytes())?;
+        for (name, kind) in &calls {
+            super::strings::write(stream, name)?;
+            super::strings::write(stream, kind)?;
+        }
+
         Ok(())
     }
 
     fn load_with_version(stream: &mut impl Read, config: &Config, _version: usize) -> Result<Self> {
-        let (prog, reals, mir, mask) = Self::read_parts(stream, config)?;
-        Self::from_parts(prog, reals, mir, mask)
+        let parts = Self::read_parts(stream, config)?;
+        Self::check_calls(&parts.prog, parts.calls.as_deref(), &parts.producer)?;
+        Self::from_parts(parts.prog, parts.reals, parts.mir, parts.mask)
     }
 
     /// what `save` writes, as JSON (mir/json.rs): the "symjit-application" file
     fn save_json(&self) -> Result<serde_json::Value> {
-        mir_mod::json::application_to_json(&self.prog, 0, self.saved_mir(), &self.reals)
+        mir_mod::json::application_to_json(
+            &self.prog,
+            0,
+            self.saved_mir(),
+            &self.reals,
+            Self::PRODUCER,
+            &Self::call_table(&self.prog),
+        )
     }
 
     /// the application of a "symjit-application" file, compiled as `load` compiles a saved one;
     /// `version` is unused (the file says its own)
     fn load_json(value: &serde_json::Value, config: &Config, _version: usize) -> Result<Self> {
-        let (prog, reals, mir, mask) = mir_mod::json::application_from_json(value, config)?;
-        Self::from_parts(prog, reals, mir, mask)
+        let parts = mir_mod::json::application_from_json(value, config)?;
+        Self::check_calls(&parts.prog, parts.calls.as_deref(), &parts.producer)?;
+        Self::from_parts(parts.prog, parts.reals, parts.mir, parts.mask)
     }
+}
+
+/// The parts of a saved application (`.sjb` or "symjit-application" JSON): its program, the reals
+/// of a complex model, its MIR, the mask of symjit's prepared kernels, the library that wrote it
+/// (empty before sjb version 5 and JSON format 2) and the kinds of the functions it calls (None
+/// before them).
+pub(crate) struct SavedParts {
+    pub prog: Program,
+    pub reals: HashSet<Loc>,
+    pub mir: Mir,
+    pub mask: usize,
+    pub producer: String,
+    pub calls: Option<Vec<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -463,10 +674,16 @@ mod tests {
         let mut bytes = Vec::new();
         app.save(&mut bytes).unwrap();
         assert_eq!(bytes[..8], Application::MAGIC.to_le_bytes());
-        assert_eq!(bytes[8..16], 4u64.to_le_bytes());
+        assert_eq!(bytes[8..16], 5u64.to_le_bytes());
+        // the producer, a short string (its length, then its bytes)
+        let n = 1 + bytes[16] as usize;
+        assert_eq!(&bytes[17..16 + n], Application::PRODUCER.as_bytes());
         // the Program header, then the Config: its magic, the options with the type (native)
-        assert_eq!(bytes[24..32], 0x802c3c77c7422e70u64.to_le_bytes());
-        assert_eq!(bytes[36..40], [0, 0, 0, 0]);
+        let c = 16 + n + 8;
+        assert_eq!(bytes[c..c + 8], 0x802c3c77c7422e70u64.to_le_bytes());
+        assert_eq!(bytes[c + 12..c + 16], [0, 0, 0, 0]);
+        // the stack limit, the argument count and the extended options, as u64
+        assert_eq!(bytes[c + 32..c + 40], 0u64.to_le_bytes());
 
         let restored = Application::load(&mut bytes.as_slice(), &app.config).unwrap();
         assert_eq!(restored.wasm(), app.wasm());

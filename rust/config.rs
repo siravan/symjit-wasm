@@ -63,6 +63,10 @@ pub const DEFAULT_STACK_LIMIT: usize = 1 << 20;
 #[derive(Clone)]
 pub struct Config {
     pub opt: u32,
+    /// The extended options: a second option bitmap, 64 bits, for options added after the 32 bits
+    /// of `opt` ran out (symjit 2.29.5; none is defined yet). Saved in `.sjb` files from version 5
+    /// and in the JSON configuration (`opt_ext`); 0 when loading older files.
+    pub opt_ext: u64,
     pub ty: CompilerType,
     pub df: Option<Arc<Defuns>>,
     pub stack: usize,
@@ -104,6 +108,13 @@ pub struct Options {
     ultra: bool,
     /// the direct arena's destination operation (two bits: 0 to 3)
     direct_arena_operation: u8,
+    /// the extended option bits (`Config::opt_ext`), written when not 0
+    #[serde(skip_serializing_if = "is_zero")]
+    opt_ext: u64,
+}
+
+fn is_zero(x: &u64) -> bool {
+    *x == 0
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -201,6 +212,10 @@ impl std::fmt::Debug for Config {
             write!(f, "debug_lock, ")?;
         }
 
+        if self.opt_ext != 0 {
+            write!(f, "opt_ext = {:#x}, ", self.opt_ext)?;
+        }
+
         write!(
             f,
             "opt_level = {}, stack limit = {}, num_args = {}",
@@ -217,6 +232,7 @@ impl Config {
     pub fn new(ty: CompilerType, opt: u32) -> Result<Config> {
         Ok(Config {
             opt,
+            opt_ext: 0,
             ty,
             df: None,
             stack: DEFAULT_STACK_LIMIT,
@@ -291,6 +307,7 @@ impl Config {
             ));
         }
         config.set_direct_arena_operation(c.options.direct_arena_operation);
+        config.opt_ext = c.options.opt_ext;
 
         config.set_debug_bytecode(c.debug.bytecode);
         config.set_debug_scalar(c.debug.scalar);
@@ -360,6 +377,7 @@ impl Config {
             stable_math: self.stable_math(),
             ultra: self.ultra(),
             direct_arena_operation: self.direct_arena_operation(),
+            opt_ext: self.opt_ext,
         };
 
         let debug: DebugOptions = DebugOptions {
@@ -403,6 +421,7 @@ impl Config {
             stable_math: self.test(STABLE_MATH),
             ultra: self.test(ULTRA),
             direct_arena_operation: self.direct_arena_operation(),
+            opt_ext: self.opt_ext,
         };
 
         let debug = DebugOptions {
@@ -479,6 +498,7 @@ impl Config {
 
         Ok(Config {
             opt,
+            opt_ext: o.opt_ext,
             ty: Self::ty_from_name(&c.ty)?,
             df,
             stack: o.stack_limit,
@@ -507,6 +527,78 @@ impl Config {
 
     fn test(&self, mask: u32) -> bool {
         self.opt & mask != 0
+    }
+
+    /// whether the extended option bits of `mask` (`opt_ext`) are set
+    #[allow(dead_code)]
+    fn test_ext(&self, mask: u64) -> bool {
+        self.opt_ext & mask != 0
+    }
+
+    /// sets or clears the extended option bits of `mask` (`opt_ext`)
+    #[allow(dead_code)]
+    fn set_ext(&mut self, mask: u64, enabled: bool) {
+        self.opt_ext = (self.opt_ext & !mask) | if enabled { mask } else { 0 };
+    }
+
+    /// The user's function called as `op` (or `cplx_<op>` in a complex program).
+    fn user_func(&self, op: &str) -> Option<&Func> {
+        let df = self.df.as_ref()?;
+        df.funcs.get(op).or_else(|| {
+            if self.is_complex() {
+                df.funcs.get(&format!("cplx_{}", op))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The kind of function a call of `op` reaches, as saved applications record it (sjb
+    /// version 5, symjit 2.29.5) and `Application::load` checks it: `builtin`, the user's `unary`,
+    /// `binary`, `unary_complex`, `binary_complex` (this crate's user functions, imported by the
+    /// module), `self`, or `undefined`. symjit also writes `sliced` and `applet` (arguments in
+    /// memory), which this crate cannot define: such a file is refused.
+    pub fn call_kind(&self, op: &str) -> &'static str {
+        if op == "@self" {
+            return "self";
+        }
+        match self.user_func(op) {
+            Some(Func::Import {
+                num_args: 1,
+                complex: false,
+            }) => "unary",
+            Some(Func::Import {
+                num_args: 2,
+                complex: false,
+            }) => "binary",
+            Some(Func::Import {
+                num_args: 1,
+                complex: true,
+            }) => "unary_complex",
+            Some(Func::Import {
+                num_args: 2,
+                complex: true,
+            }) => "binary_complex",
+            Some(Func::Import { .. }) => "import",
+            Some(Func::Unary(_)) => "unary",
+            Some(Func::Binary(_)) => "binary",
+            Some(Func::UnaryCplx(_)) => "unary_complex",
+            Some(Func::BinaryCplx(_)) => "binary_complex",
+            Some(Func::PairedUnary(_)) => "paired",
+            Some(Func::Recursive) => "self",
+            None => {
+                let builtin = VirtualTable::from_str(op).is_ok()
+                    || (self.is_complex()
+                        && VirtualTable::from_str(&format!("cplx_{}", op)).is_ok())
+                    || UNARY.contains(&op)
+                    || BINARY.contains(&op);
+                if builtin {
+                    "builtin"
+                } else {
+                    "undefined"
+                }
+            }
+        }
     }
 
     pub fn is_wasm(&self) -> bool {
@@ -1197,6 +1289,9 @@ impl Storage for Config {
         let val: u64 = self.num_args() as u64;
         stream.write_all(&val.to_le_bytes())?;
 
+        // sjb version 5
+        stream.write_all(&self.opt_ext.to_le_bytes())?;
+
         Ok(())
     }
 
@@ -1225,6 +1320,14 @@ impl Storage for Config {
             (stack, u64::from_le_bytes(bytes) as u32)
         };
 
+        // version 5 (symjit 2.29.5 on) adds the extended options
+        let opt_ext = if version >= 5 {
+            stream.read_exact(&mut bytes)?;
+            u64::from_le_bytes(bytes)
+        } else {
+            0
+        };
+
         // native, amd, amd-avx, amd-sse, arm, riscv, bytecode, debug, wasm (symjit 2.28's
         // `wasm` feature): the functions of any machine compile to WebAssembly here
         let ty: CompilerType = match ty {
@@ -1235,6 +1338,7 @@ impl Storage for Config {
 
         Ok(Config {
             opt,
+            opt_ext,
             ty,
             df: config.df.clone(),
             stack,
