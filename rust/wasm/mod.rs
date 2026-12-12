@@ -171,6 +171,11 @@ impl WasmGenerator {
         }
     }
 
+    /// The names of the functions the module imports, in order of first use.
+    pub fn imported_names(&self) -> Vec<String> {
+        self.imports.iter().map(|f| f.name.clone()).collect()
+    }
+
     /// Fails if the compiled MIR used an operation this backend cannot lower yet.
     pub fn check(&self) -> Result<()> {
         if self.unsupported.is_empty() {

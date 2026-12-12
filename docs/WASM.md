@@ -94,6 +94,20 @@ const model = await SymjitModel.compile(bytes, {
 });
 ```
 
+### Names: shadowing, operators, `log`
+
+As in symjit 2.29.5, a user function may have the name of a math function (`erf`, `tan`,
+`power`, ...): it shadows the built-in function on every route (`Expr`, SymPy, the `Composer`'s
+`append_fun` and `append_external_fun`, Symbolica's `fun` and `external_fun`; the rewrites of
+`x^2` and `x^(1/3)` are skipped for the user's `power` and `cbrt`). The module imports it under
+that name and the host must supply it (`symjit.mjs` does not fall back to its `MATH`: the
+shape's `user` lists such imports). Operators (`abs`, `floor`, `min`, ...) are compiled inline
+and cannot be redefined: declaring one is an error.
+
+`log` is the natural logarithm through the `Composer` and Symbolica, real and complex; `log10`
+is the decimal one. In models (SymPy, CellML JSON, `Expr`), a real `log` stays decimal
+(`Expr::log10` is `log10`, `Expr::ln` natural).
+
 ## Sliced functions (Rust closures)
 
 As in symjit, `Defuns::add_sliced_func` adds a Rust closure of any number of arguments (`f64`
@@ -175,8 +189,9 @@ A shared module (a model calling sliced functions) differs:
 * **`fast`** (models without parameters, with one output and at most 1000 states): the states
   as arguments, the output as the result.
 * **The `symjit` custom section** describes the calls, so that the module's bytes are all a host
-  needs: `{"version":1, "states", "obs", "params", "diffs", "mem", "complex", "fast"}` (counts
-  in f64 values; `mem` is the size of the model memory). JavaScript reads it with
+  needs: `{"version":1, "states", "obs", "params", "diffs", "mem", "complex", "fast", "user"}`
+  (counts in f64 values; `mem` is the size of the model memory; `user` the imports that are
+  user-defined functions, which the host must supply even when named like a math function). JavaScript reads it with
   `WebAssembly.Module.customSections(module, "symjit")`.
 
 ## JavaScript

@@ -552,7 +552,9 @@ fn user_functions_are_imported() {
 fn invalid_functions_are_rejected() {
     let mut df = sw::Defuns::new();
     assert!(df.add_func("f3", 3).is_err());
-    assert!(df.add_func("sin", 1).is_err());
+    // operators cannot be redefined (a math function's name can: it shadows the function)
+    assert!(df.add_func("floor", 1).is_err());
+    assert!(df.add_func("sin", 1).is_ok());
     // an undeclared function
     let text = "([('external_fun', ('out', 0), nowhere, [('param', 0)])], 0, [])";
     let mut config = sw::Config::from_name("wasm", symbolica_opt(2, false)).unwrap();
@@ -1226,12 +1228,13 @@ fn sliced_functions_run_in_the_interpreter() {
         Err(e) => assert!(e.to_string().contains("built for WebAssembly"), "{e}"),
     }
 
-    // names of symjit's functions and operators are refused (no shadowing here)
+    // operators are refused; the names of math functions are not (they shadow them)
     let mut df = sw::Defuns::new();
-    for name in ["erf", "sin", "abs"] {
-        assert!(df
-            .add_sliced_func(name, Box::new(|a: &[f64]| a[0]))
-            .is_err());
+    assert!(df
+        .add_sliced_func("abs", Box::new(|a: &[f64]| a[0]))
+        .is_err());
+    for name in ["erf", "sin"] {
+        assert!(df.add_sliced_func(name, Box::new(|a: &[f64]| a[0])).is_ok());
     }
 }
 
@@ -1335,5 +1338,259 @@ fn sliced_functions_run_in_webassembly() {
     assert_eq!(results.len(), expected.len());
     for (a, e) in results.iter().zip(&expected) {
         assert_eq!(bits(&obs(a)), bits(e), "{}", a["name"]);
+    }
+}
+
+/****************************** shadowing ******************************/
+
+// symjit 2.29.5's tests/user_function_shadowing.rs: a user function shadows the built-in
+// function of the same name on every route; operators cannot be redefined; `log` is natural
+// through the Composer and decimal in models.
+
+fn shadow_config(complex: bool, direct: bool, df: sw::Defuns) -> sw::Config {
+    let mut config = sw::Config::from_name("wasm", symbolica_opt(2, complex)).unwrap();
+    config.set_direct(direct);
+    config.set_defuns(df);
+    config
+}
+
+/// out0 = name(p0), or name(p0, p1), through `append_fun` or `append_external_fun`.
+fn shadow_call(
+    config: sw::Config,
+    name: &str,
+    binary: bool,
+    external: bool,
+) -> anyhow::Result<sw::Application> {
+    use sw::Composer;
+    let mut t = sw::Translator::new(config);
+    t.set_num_params(2);
+    let args: &[sw::Slot] = if binary {
+        &[sw::Slot::Param(0), sw::Slot::Param(1)]
+    } else {
+        &[sw::Slot::Param(0)]
+    };
+    if external {
+        t.append_external_fun(&sw::Slot::Out(0), name, args)?;
+    } else {
+        t.append_fun(&sw::Slot::Out(0), name, args, false)?;
+    }
+    t.compile()
+}
+
+const SHADOW_ROUTES: [(bool, bool); 4] =
+    [(false, false), (false, true), (true, false), (true, true)];
+
+#[test]
+fn user_functions_shadow_builtins_in_modules() {
+    let d = dir("shadowing");
+    let mut requests = Vec::new();
+    let mut want = Vec::new();
+    let host = json!({"erf": "(x) => 100 + x", "atan2": "(x, y) => 1000 * x + y",
+                      "cplx_exp": "(re, im) => [re + 1, im - 1]", "my_fun": "(x) => -x"});
+    for (direct, external) in SHADOW_ROUTES {
+        for (name, binary, complex, p, w) in [
+            ("erf", false, false, vec![0.5, 0.0], vec![100.5]),
+            ("atan2", true, false, vec![2.0, 3.0], vec![2003.0]),
+            ("my_fun", false, false, vec![0.5, 0.0], vec![-0.5]),
+            (
+                "exp",
+                false,
+                true,
+                vec![0.5, 0.25, 0.0, 0.0],
+                vec![1.5, -0.75],
+            ),
+        ] {
+            let mut df = sw::Defuns::new();
+            if complex {
+                df.add_unary_complex(name).unwrap();
+            } else {
+                df.add_func(name, if binary { 2 } else { 1 }).unwrap();
+            }
+            let app = shadow_call(shadow_config(complex, direct, df), name, binary, external)
+                .unwrap_or_else(|e| panic!("{name}, direct = {direct}: {e}"));
+            let tag = format!("{name}-{direct}-{external}");
+            let module = write_module(&d, &tag, app.wasm().unwrap());
+            requests.push(json!({"module": module, "kind": "evaluate",
+                                 "points": points(&[p]), "host": host}));
+            want.push((tag, vec![w]));
+        }
+    }
+
+    // the power rewrites (x^2 -> square, x^(1/3) -> cbrt) are skipped for the user's `power`
+    for direct in [false, true] {
+        use sw::Composer;
+        let mut df = sw::Defuns::new();
+        df.add_func("power", 2).unwrap();
+        let mut t = sw::Translator::new(shadow_config(false, direct, df));
+        t.set_num_params(1);
+        let two = t.append_constant(sw::Complex::new(2.0, 0.0)).unwrap();
+        t.append_powf(
+            &sw::Slot::Out(0),
+            &sw::Slot::Param(0),
+            &sw::Slot::Const(two),
+            false,
+        )
+        .unwrap();
+        let app = t.compile().unwrap();
+        let tag = format!("power-{direct}");
+        let module = write_module(&d, &tag, app.wasm().unwrap());
+        requests.push(
+            json!({"module": module, "kind": "evaluate", "points": points(&[vec![5.0]]),
+                             "host": {"power": "(x, y) => 1000 * x + y"}}),
+        );
+        want.push((tag, vec![vec![5002.0]]));
+    }
+
+    // the host must supply a user function named like a math function
+    let mut df = sw::Defuns::new();
+    df.add_func("erf", 1).unwrap();
+    let app = shadow_call(shadow_config(false, false, df), "erf", false, false).unwrap();
+    let module = write_module(&d, "erf-missing", app.wasm().unwrap());
+    requests
+        .push(json!({"module": module, "kind": "evaluate", "points": points(&[vec![0.5, 0.0]])}));
+
+    let Some(answer) = node(requests) else {
+        return;
+    };
+    for (a, (tag, w)) in answer.iter().zip(&want) {
+        assert_eq!(&obs(a), w, "{tag}");
+    }
+    let e = answer.last().unwrap()["error"].as_str().unwrap();
+    assert!(e.contains("no host implementation for: erf"), "{e}");
+}
+
+#[test]
+fn sliced_functions_shadow_builtins_in_the_interpreter() {
+    // `fun` is Symbolica's built-in function (prefixed `symbolica_` by the parser), and
+    // `external_fun` a user function; both reach the user's `tan`, and a user function named
+    // `symbolica_sin` (underscores in a name) is not taken for the built-in `sin`
+    let text = "([\
+        ('fun', ('out', 0), tan, [], [('param', 0)], False),\
+        ('external_fun', ('out', 1), tan, [('param', 0)]),\
+        ('external_fun', ('out', 2), symbolica_sin, [('param', 0)])\
+        ], 0, [])";
+    for direct in [false, true] {
+        let mut df = sw::Defuns::new();
+        df.add_sliced_func("tan", Box::new(|a: &[f64]| 10.0 * a[0]))
+            .unwrap();
+        df.add_sliced_func("symbolica_sin", Box::new(|a: &[f64]| -a[0]))
+            .unwrap();
+        let mut config = sw::Config::from_name("bytecode", symbolica_opt(2, false)).unwrap();
+        config.set_direct(direct);
+        config.set_defuns(df);
+        let mut app = sw::Compiler::with_config(config)
+            .translate(text.to_string(), 1)
+            .unwrap();
+        let mut outs = [f64::NAN; 3];
+        app.interpret(&[0.5], &mut outs);
+        assert_eq!(outs, [5.0, 5.0, -0.5], "direct = {direct}");
+    }
+}
+
+#[test]
+fn operators_cannot_be_redefined() {
+    // declaring one is an error (in symjit, also calling a user function named like one)
+    let mut df = sw::Defuns::new();
+    assert!(df.add_func("floor", 1).is_err());
+    assert!(df.add_func("min", 2).is_err());
+    assert!(df.add_unary_complex("abs").is_err());
+    assert!(df
+        .add_sliced_func("abs", Box::new(|a: &[f64]| a[0]))
+        .is_err());
+    // and a call of an operator is the operator
+    for direct in [false, true] {
+        assert!(shadow_call(
+            shadow_config(false, direct, sw::Defuns::new()),
+            "floor",
+            false,
+            false
+        )
+        .is_ok());
+    }
+}
+
+#[test]
+fn log_is_natural_through_the_composer() {
+    let d = dir("composer-log");
+    let x = 7.5f64;
+    let z = sw::Complex::new(x, 0.75);
+    let mut requests = Vec::new();
+    let mut want = Vec::new();
+    for (direct, external) in SHADOW_ROUTES {
+        for (name, w, wz) in [
+            ("log", x.ln(), z.ln()),
+            ("ln", x.ln(), z.ln()),
+            ("log10", x.log10(), z.log10()),
+        ] {
+            for complex in [false, true] {
+                let app = shadow_call(
+                    shadow_config(complex, direct, sw::Defuns::new()),
+                    name,
+                    false,
+                    external,
+                )
+                .unwrap();
+                let tag = format!("{name}-{complex}-{direct}-{external}");
+                let module = write_module(&d, &tag, app.wasm().unwrap());
+                let (p, w) = if complex {
+                    (vec![z.re, z.im, 0.0, 0.0], vec![wz.re, wz.im])
+                } else {
+                    (vec![x, 0.0], vec![w])
+                };
+                requests
+                    .push(json!({"module": module, "kind": "evaluate", "points": points(&[p])}));
+                want.push((tag, vec![w]));
+            }
+        }
+        // a user function named `log` is the user's
+        let mut df = sw::Defuns::new();
+        df.add_func("log", 1).unwrap();
+        let app = shadow_call(shadow_config(false, direct, df), "log", false, external).unwrap();
+        let tag = format!("user-log-{direct}-{external}");
+        let module = write_module(&d, &tag, app.wasm().unwrap());
+        requests.push(
+            json!({"module": module, "kind": "evaluate", "points": points(&[vec![x, 0.0]]),
+                             "host": {"log": "(x) => 100 + x"}}),
+        );
+        want.push((tag, vec![vec![107.5]]));
+    }
+    // Symbolica's text: `log` is natural
+    let app = translate(
+        "([('fun', ('out', 0), log, [], [('param', 0)], False)], 0, [])",
+        symbolica_opt(2, false),
+        None,
+    );
+    let module = write_module(&d, "symbolica-log", app.wasm().unwrap());
+    requests.push(
+        json!({"module": module, "kind": "evaluate", "points": points(&[vec![x, 0.0, 0.0]])}),
+    );
+    want.push(("symbolica-log".to_string(), vec![vec![x.ln()]]));
+
+    // a model's real `log` (SymPy's printer, CellML) stays decimal; `Expr::log10` is decimal
+    let v = sw::Expr::var("x");
+    let app = sw::Compiler::with_config(config(2))
+        .compile(
+            std::slice::from_ref(&v),
+            &[v.log10(), sw::Expr::unary("log", &v), v.ln()],
+        )
+        .unwrap();
+    let module = write_module(&d, "expr-log", app.wasm().unwrap());
+    requests.push(json!({"module": module, "kind": "call", "points": points(&[vec![x]])}));
+    want.push((
+        "expr-log".to_string(),
+        vec![vec![x.log10(), x.log10(), x.ln()]],
+    ));
+
+    let Some(answer) = node(requests) else {
+        return;
+    };
+    for (a, (tag, w)) in answer.iter().zip(&want) {
+        let got = obs(a);
+        let same = got
+            .iter()
+            .flatten()
+            .zip(w.iter().flatten())
+            .all(|(g, w)| (g - w).abs() <= 1e-15 * w.abs());
+        assert!(same, "{tag}: {got:?} != {w:?}");
     }
 }

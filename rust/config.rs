@@ -542,7 +542,11 @@ impl Config {
     }
 
     /// The user's function called as `op` (or `cplx_<op>` in a complex program).
-    fn user_func(&self, op: &str) -> Option<&Func> {
+    /// The user's function (`set_defuns`) a call of `op` reaches, if any: the function
+    /// declared as `op`, or in a complex program the complex one (`add_unary_complex`,
+    /// `add_binary_complex`, stored as `cplx_<op>`). A user function shadows the built-in
+    /// function of the same name (`Mir::find_op` looks the user's up first).
+    pub fn user_func(&self, op: &str) -> Option<&Func> {
         let df = self.df.as_ref()?;
         df.funcs.get(op).or_else(|| {
             if self.is_complex() {
@@ -783,14 +787,40 @@ impl Config {
         }
     }
 
-    /// `op` is a user-defined function (`Defuns`), real or complex: imported by the module and
-    /// called like a math function, with its one or two arguments in registers
-    pub fn is_imported_func(&self, op: &str) -> bool {
-        match &self.df {
-            Some(df) => [op.to_string(), format!("cplx_{}", op)]
-                .iter()
-                .any(|name| matches!(df.funcs.get(name), Some(Func::Import { .. }))),
-            None => false,
+    /// Whether a call of `op` passes its arguments in registers (the built-in functions and
+    /// the user's declared functions, imported by the module) rather than in the `__Arg` slots
+    /// (sliced functions, recursive calls). The user's function decides, if there is one, so
+    /// that it can shadow a built-in function of either kind.
+    pub fn call_by_register(&self, op: &str) -> bool {
+        if op == "@self" {
+            return false;
+        }
+        match self.user_func(op) {
+            Some(Func::Slice { .. } | Func::Recursive) => false,
+            Some(_) => true,
+            None => VirtualTable::from_str(op).is_ok() || op.starts_with("composer_"),
+        }
+    }
+
+    /// The name of a function called through the `Composer` (Rust, Symbolica): `log` is the
+    /// natural logarithm there (`ln`), as in Symbolica, unless the user declared a function
+    /// named `log`. (In SymPy and CellML models, a real `log` is the decimal logarithm.) An
+    /// operator of symjit (`abs`, `floor`, `min`, ...) cannot be redefined: calling a user
+    /// function with such a name is an error rather than a silent call of the operator.
+    pub fn composer_fun(&self, op: &str) -> Result<String> {
+        if self.user_func(op).is_some() {
+            let oper = Operation::new(op);
+            if self.is_intrinsic_unary(&oper) || self.is_intrinsic_binary(&oper) {
+                return Err(anyhow!(
+                    "`{}` is an operator of symjit and cannot be redefined by a user function",
+                    op
+                ));
+            }
+            Ok(op.into())
+        } else if op == "log" {
+            Ok("ln".into())
+        } else {
+            Ok(op.into())
         }
     }
 
@@ -1246,6 +1276,16 @@ impl Config {
     }
 
     pub fn symbolica_fun(&self, fun: &str, is_real: bool) -> String {
+        // a user function shadows the built-in one, under either name
+        if self.user_func(fun).is_some() {
+            return fun.into();
+        }
+        if let Some(op) = fun.strip_prefix("symbolica_") {
+            if self.user_func(op).is_some() {
+                return op.into();
+            }
+        }
+
         if fun == "symbolica_sqrt" {
             if is_real {
                 "real_root".into()

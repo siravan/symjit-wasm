@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 
 use super::applet::Applet;
+use super::code::Func;
 use super::complexify::Complexifier;
 use super::mir as mir_mod;
 use super::config::Config;
@@ -152,27 +153,41 @@ impl Application {
             prog.count_params,
         )?;
         generator.check()?;
+        // the imports the host must supply: the user's functions, also those named like a
+        // math function (they shadow it)
+        let user: Vec<String> = match &prog.config().df {
+            Some(df) => generator
+                .imported_names()
+                .into_iter()
+                .filter(|name| matches!(df.funcs.get(name), Some(Func::Import { .. })))
+                .collect(),
+            None => Vec::new(),
+        };
         let mut module = generator.bytes();
-        custom_section(&mut module, SHAPE_SECTION, Self::shape(prog).as_bytes());
+        let shape = Self::shape(prog, &user);
+        custom_section(&mut module, SHAPE_SECTION, shape.as_bytes());
         Ok(module)
     }
 
     /// The shape of the module's calls, as JSON (its custom section `symjit`): the counts of
     /// states, observables, parameters and diffs, in f64 values (a complex value is two), the
     /// size of the model memory in f64 values (states, then observables, then diffs),
-    /// whether the model is complex and whether the module exports `fast`. A Symbolica or
-    /// `Composer` model has no states: its inputs are its parameters.
-    fn shape(prog: &Program) -> String {
+    /// whether the model is complex, whether the module exports `fast`, and the imports that
+    /// are the user's functions (`user`: the host must supply them, also those named like a
+    /// math function). A Symbolica or `Composer` model has no states: its inputs are its
+    /// parameters.
+    fn shape(prog: &Program, user: &[String]) -> String {
         format!(
             "{{\"version\":1,\"states\":{},\"obs\":{},\"params\":{},\"diffs\":{},\"mem\":{},\
-             \"complex\":{},\"fast\":{}}}",
+             \"complex\":{},\"fast\":{},\"user\":{}}}",
             prog.count_states,
             prog.count_obs,
             prog.count_params,
             prog.count_diffs,
             prog.mem_size(),
             prog.config().is_complex(),
-            prog.count_params == 0 && prog.count_obs == 1 && prog.count_diffs == 0
+            prog.count_params == 0 && prog.count_obs == 1 && prog.count_diffs == 0,
+            serde_json::to_string(user).unwrap_or_else(|_| "[]".into())
         )
     }
 

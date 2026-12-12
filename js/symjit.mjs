@@ -560,10 +560,14 @@ export function shapeOf(module) {
     return JSON.parse(new TextDecoder().decode(sections[0]));
 }
 
-/** The functions `module` imports that neither MATH nor `host` supplies. */
+/** The functions `module` imports that neither MATH nor `host` supplies. The user's functions
+ * (the shape's `user`) must come from `host`, also those named like a math function (they
+ * shadow it). */
 export function missingImports(module, host = {}) {
+    const user = new Set(shapeOf(module).user ?? []);
     return WebAssembly.Module.imports(module)
-        .filter((i) => i.kind === "function" && !(i.name in host) && !(i.name in MATH))
+        .filter((i) => i.kind === "function" && !(i.name in host)
+            && (user.has(i.name) || !(i.name in MATH)))
         .map((i) => i.name);
 }
 

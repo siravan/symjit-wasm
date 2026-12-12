@@ -6,7 +6,7 @@ use std::fmt;
 use std::slice::from_raw_parts;
 use std::sync::Arc;
 
-use super::code::{Func, VirtualTable};
+use super::code::Func;
 use super::types::{ElemType, Element};
 
 /// A sliced function: a closure of the arguments, as in symjit.
@@ -103,8 +103,13 @@ impl Defuns {
         } else {
             name.to_string()
         };
-        if VirtualTable::from_str(&key).is_ok() {
-            return Err(anyhow!("cannot redefine function {}.", name));
+        // a user function shadows a built-in function of the same name, but an operator
+        // (`abs`, `floor`, `min`, ...) is compiled inline and cannot be redefined
+        if super::config::is_operator_name(name) {
+            return Err(anyhow!(
+                "`{}` is an operator of symjit and cannot be redefined by a user function",
+                name
+            ));
         }
         self.funcs.insert(key, Func::Import { num_args, complex });
         Ok(())
@@ -147,11 +152,13 @@ impl Defuns {
     where
         T: Copy + Sized + Element,
     {
-        if VirtualTable::from_str(name).is_ok()
-            || VirtualTable::from_str(&format!("cplx_{}", name)).is_ok()
-            || super::config::is_operator_name(name)
-        {
-            return Err(anyhow!("cannot redefine function {}.", name));
+        // a user function shadows a built-in function of the same name, but an operator
+        // (`abs`, `floor`, `min`, ...) is compiled inline and cannot be redefined
+        if super::config::is_operator_name(name) {
+            return Err(anyhow!(
+                "`{}` is an operator of symjit and cannot be redefined by a user function",
+                name
+            ));
         }
 
         let ext = Box::new(closure);
