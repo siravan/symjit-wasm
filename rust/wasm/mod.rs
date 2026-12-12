@@ -29,6 +29,18 @@
 // Registers are WebAssembly locals; stack slots live in linear memory below
 // `__heap_base`, addressed through a mutable stack-pointer global. Labels and jumps
 // are structured by flow.rs; recursive calls (`@self`) call `run`.
+//
+// A model calling a sliced function (`Defuns::add_sliced_func`, a Rust closure) is a *shared*
+// module instead: it calls symjit's trampoline `f(env, args, n, result)` with `call_indirect`
+// through the compiler's function table, with its arguments in its stack frame, which must be
+// in the compiler's memory. It imports both from the compiling instance
+//   (import "symjit" "__indirect_function_table" (table 0 funcref))
+//   (import "symjit" "memory" (memory 0))                              ;; re-exported as "memory"
+// and has no memory or `__heap_base` of its own: the host allocates its stack in that memory
+// and sets the exported globals `__stack_limit` (the lowest address) and `__stack_pointer`
+// (the top); `__stack_size` is the size it needs. No `fast` export. Only a compiler running as
+// WebAssembly (wasm32) can make one: the trampoline's and the closure's addresses are those
+// of the compiling instance.
 
 mod encoder;
 mod flow;
@@ -40,7 +52,7 @@ mod tests;
 use anyhow::{anyhow, Result};
 
 use super::code::Func;
-use super::config::{Config, ABI_AREA};
+use super::config::{Config, ABI_AREA, SPILL_AREA};
 use super::generator::{Generator, GeneratorType};
 use super::symbol::Loc;
 use super::utils::{align_stack, Reg};
@@ -69,7 +81,8 @@ const L_GEN0: u32 = 11;
 
 // globals
 const G_SP: u32 = 0;
-const G_HEAP_BASE: u32 = 1;
+const G_HEAP_BASE: u32 = 1; // shared modules: `__stack_limit`
+const G_STACK_SIZE: u32 = 2; // shared modules only
 
 const PAGE: u32 = 65536;
 // the stack region (below `__heap_base`) is at most this large, unless two frames
@@ -98,6 +111,11 @@ enum Item {
     CallImport(String),
     /// recursive `call` of `run` (`@self`)
     CallSelf,
+    /// `call_indirect` of a sliced function's trampoline (the table index is on the stack)
+    CallSliced,
+    /// `(sp - lowest) < frame`, sp on the stack: the lowest address is 0, or `__stack_limit`
+    /// in a shared module (known only in `seal`)
+    StackCheck(u32),
     Label(String),
     Branch(String),
     BranchIf {
@@ -121,6 +139,8 @@ pub struct WasmGenerator {
     consts: Vec<f64>,
     imports: Vec<ImportedFunc>, // in order of first use
     recursive: bool,
+    /// calls a sliced function: a shared module (see the top of this file)
+    shared: bool,
     count_gen: u32,
     frame_bytes: u32,
     count_states: u32,
@@ -139,6 +159,7 @@ impl WasmGenerator {
             consts: Vec::new(),
             imports: Vec::new(),
             recursive: false,
+            shared: false,
             count_gen: 0,
             frame_bytes: 0,
             count_states: 0,
@@ -231,6 +252,35 @@ impl WasmGenerator {
             self.load(Reg::Temp, L_STACK, 1);
         }
         Ok(())
+    }
+
+    // A sliced function, as symjit's native code calls it: `f_scalar(env, args, num_args,
+    // result)` with the arguments in the `__Arg` slots (Stack[SPILL_AREA..]) and the result in
+    // Stack[0] (and Stack[1] if complex). On wasm32, a function pointer is an index into the
+    // compiler's function table and `env` an address in its memory.
+    fn call_sliced(&mut self, op: &str, num_args: usize, f_scalar: usize, env: usize) {
+        if !cfg!(target_family = "wasm") {
+            self.unsupported(&format!(
+                "the sliced function `{}` in a module made by a native build (only the \
+                 compiler built for WebAssembly can make modules that call Rust closures)",
+                op
+            ));
+            return;
+        }
+        self.shared = true;
+        self.op(Op::I32Const(env as u32 as i32));
+        self.op(Op::LocalGet(L_STACK));
+        self.op(Op::I32Const(8 * SPILL_AREA as i32));
+        self.op(Op::I32Add);
+        self.op(Op::I32Const(num_args as i32));
+        self.op(Op::LocalGet(L_STACK));
+        self.op(Op::I32Const(f_scalar as u32 as i32));
+        self.body.push(Item::CallSliced);
+        self.op(Op::Drop);
+        self.load(Reg::Ret, L_STACK, 0);
+        if self.config.is_complex() {
+            self.load(Reg::Temp, L_STACK, 1);
+        }
     }
 
     fn get(&mut self, r: Reg) {
@@ -507,9 +557,28 @@ impl WasmGenerator {
             results: vec![ValType::I32],
         });
 
+        // symjit's trampoline: (env, args, num_args, result) -> bool
+        let sliced_ty = if self.shared {
+            m.add_type(FuncType {
+                params: vec![ValType::I32; 4],
+                results: vec![ValType::I32],
+            })
+        } else {
+            0
+        };
+
         let mut flow: Vec<Flow> = Vec::with_capacity(self.body.len());
 
         for item in std::mem::take(&mut self.body) {
+            if let Item::StackCheck(frame) = item {
+                if self.shared {
+                    flow.push(Flow::Op(Op::GlobalGet(G_HEAP_BASE)));
+                    flow.push(Flow::Op(Op::I32Sub));
+                }
+                flow.push(Flow::Op(Op::I32Const(frame as i32)));
+                flow.push(Flow::Op(Op::I32LtU));
+                continue;
+            }
             flow.push(match item {
                 Item::Op(op) => Flow::Op(op),
                 Item::Const(idx) => match self.consts.get(idx as usize) {
@@ -524,6 +593,8 @@ impl WasmGenerator {
                     Flow::Op(Op::Call(k as u32))
                 }
                 Item::CallSelf => Flow::Op(Op::Call(run_idx)),
+                Item::CallSliced => Flow::Op(Op::CallIndirect(sliced_ty)),
+                Item::StackCheck(_) => unreachable!(),
                 Item::Label(l) => Flow::Label(l),
                 Item::Branch(l) => Flow::Branch(l),
                 Item::BranchIf {
@@ -581,7 +652,7 @@ impl WasmGenerator {
 
         let fast_mem_bytes = self.fast_mem_size.map(|n| align_stack(8 * n.max(1)));
 
-        if let Some(mem_bytes) = fast_mem_bytes {
+        if let Some(mem_bytes) = fast_mem_bytes.filter(|_| !self.shared) {
             // one wasm parameter per state; hosts reject more than MAX_PARAMS
             if self.count_obs > 0 && self.count_states <= MAX_PARAMS {
                 let fast = self.fast_function(&mut m, run_idx, mem_bytes);
@@ -608,19 +679,36 @@ impl WasmGenerator {
             .clamp(min_bytes, MAX_STACK)
             .max(frame.saturating_mul(2).min(2 * MAX_FRAME));
         let heap_base = stack.div_ceil(PAGE) * PAGE;
-        // plus one free page above `__heap_base` for the host's data
-        m.memory_pages = Some(heap_base / PAGE + 1);
 
-        m.globals.push(Global {
-            ty: ValType::I32,
-            mutable: true,
-            init: heap_base as i32,
-        });
-        m.globals.push(Global {
-            ty: ValType::I32,
-            mutable: false,
-            init: heap_base as i32,
-        });
+        if self.shared {
+            // the compiler's memory and table; the host places the stack
+            m.import_table = Some((
+                IMPORT_MODULE.to_string(),
+                "__indirect_function_table".to_string(),
+            ));
+            m.import_memory = Some((IMPORT_MODULE.to_string(), "memory".to_string()));
+            for (mutable, init) in [(true, 0), (true, 0), (false, stack as i32)] {
+                m.globals.push(Global {
+                    ty: ValType::I32,
+                    mutable,
+                    init,
+                });
+            }
+        } else {
+            // plus one free page above `__heap_base` for the host's data
+            m.memory_pages = Some(heap_base / PAGE + 1);
+
+            m.globals.push(Global {
+                ty: ValType::I32,
+                mutable: true,
+                init: heap_base as i32,
+            });
+            m.globals.push(Global {
+                ty: ValType::I32,
+                mutable: false,
+                init: heap_base as i32,
+            });
+        }
 
         m.exports.push(Export {
             name: "run".to_string(),
@@ -639,11 +727,25 @@ impl WasmGenerator {
             kind: ExportKind::Memory,
             idx: 0,
         });
-        m.exports.push(Export {
-            name: "__heap_base".to_string(),
-            kind: ExportKind::Global,
-            idx: G_HEAP_BASE,
-        });
+        if self.shared {
+            for (name, idx) in [
+                ("__stack_pointer", G_SP),
+                ("__stack_limit", G_HEAP_BASE),
+                ("__stack_size", G_STACK_SIZE),
+            ] {
+                m.exports.push(Export {
+                    name: name.to_string(),
+                    kind: ExportKind::Global,
+                    idx,
+                });
+            }
+        } else {
+            m.exports.push(Export {
+                name: "__heap_base".to_string(),
+                kind: ExportKind::Global,
+                idx: G_HEAP_BASE,
+            });
+        }
 
         m.encode()
     }
@@ -1055,6 +1157,7 @@ impl Generator for WasmGenerator {
             | Func::UnaryCplx(_)
             | Func::BinaryCplx(_)
             | Func::Import { .. }
+            | Func::Slice { .. }
             | Func::Recursive => {}
             Func::PairedUnary(_) => self.unsupported(&format!("function `{}`", op)),
         }
@@ -1064,6 +1167,15 @@ impl Generator for WasmGenerator {
     fn call(&mut self, op: &str, num_args: usize) -> Result<()> {
         if op == "@self" {
             return self.call_self();
+        }
+
+        let sliced = match self.config.df.as_ref().and_then(|df| df.funcs.get(op)) {
+            Some(Func::Slice { f_scalar, env }) => Some((*f_scalar as usize, *env as usize)),
+            _ => None,
+        };
+        if let Some((f_scalar, env)) = sliced {
+            self.call_sliced(op, num_args, f_scalar, env);
+            return Ok(());
         }
 
         if self.config.is_external_func(op) || !(1..=2).contains(&num_args) {
@@ -1146,11 +1258,10 @@ impl Generator for WasmGenerator {
         self.count_states = count_states as u32;
         self.count_obs = count_obs as u32;
 
-        // if sp < frame_bytes { return 1 }
+        // if sp - lowest < frame_bytes { return 1 }
         self.op(Op::GlobalGet(G_SP));
         self.op(Op::LocalTee(L_SAVED_SP));
-        self.op(Op::I32Const(self.frame_bytes as i32));
-        self.op(Op::I32LtU);
+        self.body.push(Item::StackCheck(self.frame_bytes));
         self.op(Op::If(BlockType::Empty));
         self.op(Op::I32Const(1));
         self.op(Op::Return);

@@ -61,6 +61,8 @@ pub enum Op {
     BrTable(Vec<u32>, u32),
     Return,
     Call(u32),
+    /// `call_indirect` of type `idx` through table 0
+    CallIndirect(u32),
     Drop,
     Select,
 
@@ -224,6 +226,11 @@ impl Op {
                 buf.push(0x10);
                 leb_u32(buf, *f);
             }
+            Op::CallIndirect(ty) => {
+                buf.push(0x11);
+                leb_u32(buf, *ty);
+                buf.push(0x00);
+            }
             Op::Drop => buf.push(0x1a),
             Op::Select => buf.push(0x1b),
 
@@ -383,12 +390,16 @@ impl Function {
     }
 }
 
-/// A module with imported functions only (no imported memory/tables/globals),
-/// one memory, and i32 globals. Function indices are imports first, then `funcs`.
+/// A module with imported functions, one memory (its own, or imported) and optionally an
+/// imported table, and i32 globals. Function indices are imports first, then `funcs`.
 #[derive(Default)]
 pub struct Module {
     pub types: Vec<FuncType>,
     pub imports: Vec<Import>,
+    /// (module, field) of an imported memory, instead of `memory_pages`
+    pub import_memory: Option<(String, String)>,
+    /// (module, field) of an imported function table (`call_indirect`)
+    pub import_table: Option<(String, String)>,
     pub funcs: Vec<Function>,
     pub memory_pages: Option<u32>,
     pub globals: Vec<Global>,
@@ -425,14 +436,32 @@ impl Module {
         section(&mut buf, 1, &s);
 
         // 2: import section
-        if !self.imports.is_empty() {
+        let count = self.imports.len()
+            + self.import_memory.is_some() as usize
+            + self.import_table.is_some() as usize;
+        if count > 0 {
             let mut s = Vec::new();
-            leb_u32(&mut s, self.imports.len() as u32);
+            leb_u32(&mut s, count as u32);
             for im in self.imports.iter() {
                 name(&mut s, &im.module);
                 name(&mut s, &im.field);
                 s.push(0x00); // function import
                 leb_u32(&mut s, im.type_idx);
+            }
+            if let Some((module, field)) = &self.import_table {
+                name(&mut s, module);
+                name(&mut s, field);
+                s.push(0x01); // table import
+                s.push(0x70); // funcref
+                s.push(0x00); // limits: min only
+                leb_u32(&mut s, 0);
+            }
+            if let Some((module, field)) = &self.import_memory {
+                name(&mut s, module);
+                name(&mut s, field);
+                s.push(0x02); // memory import
+                s.push(0x00); // limits: min only
+                leb_u32(&mut s, 0);
             }
             section(&mut buf, 2, &s);
         }

@@ -1,0 +1,18 @@
+# For tests/wasm.rs (`sliced_functions_run_in_webassembly`): the compiler built for WebAssembly
+# with Rust closures registered as sliced functions (`sliced_defuns`), as a program embedding
+# symjit-wasm would register its own.
+[package]
+name = "symjit-wasm-sliced-test"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+symjit-wasm = { path = "../..", features = ["sympy"] }
+num-complex = "0.4"

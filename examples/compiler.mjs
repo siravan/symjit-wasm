@@ -27,6 +27,8 @@ export function options({ optLevel = 2, cse = true, complex = false, direct = fa
         | PARALLEL_MUL | (stableMath ? STABLE_MATH : 0) | ((optLevel & 0xf) << 8);
 }
 
+import { linkerOf } from "./symjit.mjs";
+
 export class SymjitCompiler {
     /** Instantiates the compiler's module (its bytes, or a compiled `WebAssembly.Module`). */
     static async load(module) {
@@ -40,6 +42,15 @@ export class SymjitCompiler {
         this.exports = instance.exports;
     }
 
+    /**
+     * The linker of this instance (`SymjitModel.compile(bytes, host, compiler.linker)`): the
+     * modules of models calling Rust closures (sliced functions) run in its memory and call
+     * through its function table. Needs a compiler built with `--export-table` (build.rs).
+     */
+    get linker() {
+        return linkerOf(this.exports);
+    }
+
     /** The crate's version. */
     get version() {
         return this.#string(this.exports.info());
@@ -47,7 +58,9 @@ export class SymjitCompiler {
 
     /**
      * Compiles a SymPy model (JSON) into a module. `functions` declares the user-defined
-     * functions the model calls, {name: arity} (real) or {name: [arity, "complex"]}.
+     * functions the model calls, {name: arity} (real) or {name: [arity, "complex"]}, or is the
+     * address of a `Defuns` made in Rust, e.g. with closures (`Defuns::add_sliced_func`): the
+     * caller keeps it alive while the models using it run, then releases it (`finalize_defuns`).
      */
     compile(json, opt = options(), functions = {}) {
         return this.#withDefuns(functions, (df) =>
@@ -74,8 +87,12 @@ export class SymjitCompiler {
         }
     }
 
+    // `functions`: {name: arity | [arity, "complex"]}, or the address of a `Defuns` made in
+    // Rust (e.g. holding closures, `Defuns::add_sliced_func`), which the caller keeps and
+    // releases (`finalize_defuns`) after the models using it
     #withDefuns(functions, f) {
         const e = this.exports;
+        if (typeof functions === "number") return this.#result(f(functions));
         const df = e.create_defuns();
         try {
             for (const [name, spec] of Object.entries(functions)) {

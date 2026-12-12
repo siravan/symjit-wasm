@@ -7,8 +7,13 @@ use num_traits::identities::Zero;
 
 use super::{ArithOp, BinOp, FusedOp, Instruction, Mir, UniOp};
 use super::super::code::Func;
+use super::super::config::SPILL_AREA;
 use super::super::symbol::Loc;
 use super::super::utils::{bool_to_f64, Reg};
+
+/// symjit's trampoline of a sliced function: (env, args, num_args, result) -> bool
+type SlicedFunc =
+    unsafe extern "C" fn(*const std::ffi::c_void, *const f64, usize, *mut f64) -> bool;
 
 impl Mir {
     fn get(regs: &[f64], r: Reg) -> f64 {
@@ -265,7 +270,7 @@ impl Mir {
                     returns.push(ip);
                     ip = *self.labels.get(label).unwrap() - 1;
                 }
-                Instruction::Call { label, .. } => {
+                Instruction::Call { label, num_args } => {
                     let f = self.find_op(label).unwrap();
                     match &f {
                         Func::Unary(p) => Self::set(regs, Reg::Ret, p(Self::get(regs, Reg::Left))),
@@ -307,6 +312,27 @@ impl Mir {
                         Func::Import { .. } => {
                             Self::set(regs, Reg::Ret, f64::NAN);
                             Self::set(regs, Reg::Temp, f64::NAN);
+                        }
+                        // a sliced function, as symjit's interpreter calls it: its arguments
+                        // are the `__Arg` stack slots (a complex one takes two), the result
+                        // (re, im) goes to Ret and Temp
+                        Func::Slice { env, f_scalar } => {
+                            let mut val: Complex<f64> = Complex::ZERO;
+                            if stack.len() >= SPILL_AREA + *num_args {
+                                let f: SlicedFunc = unsafe { std::mem::transmute(*f_scalar) };
+                                unsafe {
+                                    f(
+                                        *env,
+                                        stack.as_ptr().add(SPILL_AREA),
+                                        *num_args,
+                                        &mut val as *mut _ as *mut f64,
+                                    );
+                                }
+                            } else {
+                                val = Complex::new(f64::NAN, f64::NAN);
+                            }
+                            Self::set(regs, Reg::Ret, val.re);
+                            Self::set(regs, Reg::Temp, val.im);
                         }
                         Func::Recursive => unimplemented!(),
                     }

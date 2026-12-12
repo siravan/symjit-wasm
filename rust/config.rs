@@ -556,8 +556,8 @@ impl Config {
     /// The kind of function a call of `op` reaches, as saved applications record it (sjb
     /// version 5, symjit 2.29.5) and `Application::load` checks it: `builtin`, the user's `unary`,
     /// `binary`, `unary_complex`, `binary_complex` (this crate's user functions, imported by the
-    /// module), `self`, or `undefined`. symjit also writes `sliced` and `applet` (arguments in
-    /// memory), which this crate cannot define: such a file is refused.
+    /// module), `sliced` (a closure, `Defuns::add_sliced_func`), `self`, or `undefined`. symjit
+    /// also writes `applet`, which this crate cannot define: such a file is refused.
     pub fn call_kind(&self, op: &str) -> &'static str {
         if op == "@self" {
             return "self";
@@ -585,6 +585,7 @@ impl Config {
             Some(Func::UnaryCplx(_)) => "unary_complex",
             Some(Func::BinaryCplx(_)) => "binary_complex",
             Some(Func::PairedUnary(_)) => "paired",
+            Some(Func::Slice { .. }) => "sliced",
             Some(Func::Recursive) => "self",
             None => {
                 let builtin = VirtualTable::from_str(op).is_ok()
@@ -770,8 +771,16 @@ impl Config {
 
     // user-defined functions are imported and called like the math functions, so only a
     // recursive call takes the kernel convention
+    /// `op` takes its arguments in memory and returns a value of the model's type (complex in
+    /// a complex model): a recursive call or a sliced function, as in symjit
     pub fn is_external_func(&self, op: &str) -> bool {
-        op == "@self"
+        if op == "@self" {
+            true
+        } else if let Some(df) = &self.df {
+            matches!(df.funcs.get(op), Some(Func::Slice { .. }))
+        } else {
+            false
+        }
     }
 
     /// `op` is a user-defined function (`Defuns`), real or complex: imported by the module and
@@ -1192,6 +1201,11 @@ const UNARY: &[&str] = &[
 
 // the list of intrinsic binary ops, i.e., operations that can be implemented directly in
 // machine code
+/// `name` is one of symjit's operators (compiled inline): a user function cannot have its name.
+pub fn is_operator_name(name: &str) -> bool {
+    UNARY.contains(&name) || BINARY.contains(&name)
+}
+
 const BINARY: &[&str] = &[
     "plus",
     "minus",

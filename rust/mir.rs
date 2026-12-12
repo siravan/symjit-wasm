@@ -1402,6 +1402,7 @@ impl Mir {
                             Func::Unary(_)
                             | Func::Binary(_)
                             | Func::PairedUnary(_)
+                            | Func::Slice { .. }
                             | Func::Import { complex: false, .. } => ir.call(label, *num_args)?,
                             Func::UnaryCplx(_)
                             | Func::BinaryCplx(_)

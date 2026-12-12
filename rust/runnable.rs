@@ -281,9 +281,9 @@ impl Application {
 
     /// Checks the calls of a loaded program against its configuration's functions (the
     /// `Defuns` of the configuration passed to `load`): every function a saved application calls
-    /// must be defined, as the same kind of function it was compiled for. symjit's sliced
-    /// functions and applets take their arguments in memory, which a module cannot pass to an
-    /// imported function: a file of symjit that calls them is refused. `calls` is the saved table
+    /// must be defined, as the same kind of function it was compiled for (a sliced function as
+    /// a sliced one, `Defuns::add_sliced_func`). symjit's applets are not supported: a file of
+    /// symjit that calls one is refused. `calls` is the saved table
     /// (version 5), or None for older files, which are checked for undefined functions only.
     fn check_calls(
         prog: &Program,
@@ -326,14 +326,20 @@ impl Application {
                     name,
                     now
                 )
-            } else if saved == "sliced" || saved == "applet" {
+            } else if saved == "applet" {
                 anyhow!(
-                    "the saved application{} calls `{}` as a {} function (arguments in memory), \
-                     which a WebAssembly module cannot call: only unary and binary functions \
-                     are imported",
+                    "the saved application{} calls `{}` as an applet, which symjit-wasm does \
+                     not support",
+                    by,
+                    name
+                )
+            } else if saved == "sliced" {
+                anyhow!(
+                    "the saved application{} calls `{}` as a sliced function, but the \
+                     configuration defines it as {} (Defuns::add_sliced_func defines it)",
                     by,
                     name,
-                    saved
+                    now
                 )
             } else if now == "undefined" || now == "builtin" {
                 anyhow!(

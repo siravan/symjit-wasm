@@ -34,8 +34,9 @@ All of symjit's front ends produce modules:
   crate 0.2.1) a file names its writer (`Application::PRODUCER`, `sjb_producer`), holds the
   configuration's extended options (`Config::opt_ext`) and the kind of each function it calls
   (`Config::call_kind`): `unary`, `binary`, `unary_complex`, `binary_complex` (imported here),
-  `builtin`, `self`, and symjit's `sliced` and `applet`, which a module cannot call. Loading checks
-  them against the `Defuns` given: a missing function or one of another kind is an error. Since
+  `builtin`, `self`, `sliced` (`Defuns::add_sliced_func`) and symjit's `applet`, which is not
+  supported. Loading checks them against the `Defuns` given: a missing function or one of another
+  kind is an error. Since
   0.2.2 (with symjit 2.29.5) the body follows its length and ends with an FNV-1a checksum,
   checked before parsing; the MIR is decoded strictly (an undecodable instruction is an error
   instead of the end of the program).
@@ -53,7 +54,8 @@ What is supported: loading and storing states, observables, parameters and stack
 constants; real and complex arithmetic (including `stable_math`); powers, `sqrt`, `Abs`,
 roundings; comparisons, `And`/`Or`/`Not`, `Min`/`Max`, `Piecewise`; the loops, if/else blocks
 and gotos of Symbolica evaluators and `Composer` programs; `Sum`/`Product` loops; math functions
-and user-defined functions, imported from the host; recursive calls (`Defuns::add_self`).
+and user-defined functions, imported from the host; sliced functions (Rust closures,
+`Defuns::add_sliced_func`); recursive calls (`Defuns::add_self`).
 
 Not supported: compression mode (`compress` has no effect here) and the SIMD, thread and
 fast-complex options of symjit (they have no effect: a module evaluates one point per call).
@@ -92,6 +94,42 @@ const model = await SymjitModel.compile(bytes, {
 });
 ```
 
+## Sliced functions (Rust closures)
+
+As in symjit, `Defuns::add_sliced_func` adds a Rust closure of any number of arguments (`f64`
+for real models, `Complex<f64>` for complex ones; not JavaScript functions):
+
+```rust
+df.add_sliced_func("f", Box::new(|a: &[f64]| a[0] * a[1] + a[2]))?;
+df.add_sliced_func("g", Box::new(|a: &[Complex<f64>]| a[0] * a[0]))?;
+```
+
+The call takes symjit's path: the arguments are saved in the `__Arg` stack slots and symjit's
+trampoline `f(env, args, num_args, result) -> bool` calls the closure. The bytecode interpreter
+calls it directly. A module calls it with `call_indirect` through the compiler's function table,
+with `env`, `args` and `result` addresses in the compiler's memory, so
+
+* only the compiler built for WebAssembly (wasm32) can make such a module, linked with
+  `--export-table` (this crate's `build.rs` adds it to its cdylib; a program embedding the crate
+  in its own WebAssembly binary must add it too). A native build refuses the model
+  ("the WebAssembly backend does not support the sliced function ...");
+* the module is *shared*: it imports the compiler's memory and table (below) and runs beside the
+  compiler instance that made it, linked by `js/symjit.mjs`;
+* the closures must outlive the modules: they are freed with the last `Defuns` holding them.
+
+```js
+// `df`: the address of a Defuns made in Rust by an export of the compiler's binary
+const bytes = compiler.translate(instructions, 3, options(), df);
+const model = await SymjitModel.compile(bytes, {}, compiler.linker);
+model.evaluate([2, 3, 4]);
+model.free();                         // its block of the compiler's memory
+compiler.exports.finalize_defuns(df); // after the models
+```
+
+`tests/sliced/` is such a binary (the crate plus `sliced_defuns`, two closures), tested by
+`sliced_functions_run_in_webassembly`. A shared module's addresses are those of the instance
+that compiled it: its bytes cannot run in another instance or be saved for later.
+
 ## Module interface
 
 ```wat
@@ -106,6 +144,20 @@ const model = await SymjitModel.compile(bytes, {
 (func (export "fast") (param $x0 f64) ... (result f64))   ;; some models
 ;; custom section "symjit": the call shape (JSON)
 ```
+
+A shared module (a model calling sliced functions) differs:
+
+```wat
+(import "symjit" "__indirect_function_table" (table 0 funcref))  ;; the compiler's
+(import "symjit" "memory" (memory 0))                             ;; the compiler's, re-exported
+(global (export "__stack_pointer") (mut i32))  ;; the top of the stack, set by the host
+(global (export "__stack_limit") (mut i32))    ;; its lowest address, set by the host
+(global (export "__stack_size") i32)           ;; the stack it needs
+;; no "__heap_base", no "fast"
+```
+
+`SymjitModel` allocates the stack, parameters and model memory in the compiler's memory
+(`symjit_alloc`), sets the two globals and restores the stack pointer after each call.
 
 * **Imports.** Only the functions the model uses, from the module `"symjit"`, under symjit's
   names (`sin`, `exp`, `ln`, `log10`, `power`, `atan2`, `arcsinh`, `erf`, `gamma`, ...; complex

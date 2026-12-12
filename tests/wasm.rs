@@ -944,7 +944,10 @@ fn cse_keeps_calls_with_swapped_arguments_apart() {
     for i in 0..N {
         for j in 0..N {
             let o = 2 * (N * i + j);
-            rows.push(format!("('powf', ('out', {}), ('param', {}), ('param', {}), False)", o, i, j));
+            rows.push(format!(
+                "('powf', ('out', {}), ('param', {}), ('param', {}), False)",
+                o, i, j
+            ));
             rows.push(format!(
                 "('fun', ('out', {}), atan2, [], [('param', {}), ('param', {})], False)",
                 o + 1,
@@ -981,5 +984,356 @@ fn cse_keeps_calls_with_swapped_arguments_apart() {
                 close(&obs, &want, 1e-14);
             }
         }
+    }
+}
+
+// js/symjit.mjs's math functions against the crate's interpreter (rust/code.rs), at ordinary and
+// special points: within the host's accuracy (JavaScript's Math is not Rust's), NaNs as equal,
+// and each complex result scaled by its magnitude
+fn agree(got: &[Vec<f64>], want: &[Vec<f64>], names: &[&str], width: usize, pts: &[Vec<f64>]) {
+    let mut bad = Vec::new();
+    for (k, (g, w)) in got.iter().zip(want).enumerate() {
+        for (j, name) in names.iter().enumerate() {
+            let (g, w) = (
+                &g[j * width..(j + 1) * width],
+                &w[j * width..(j + 1) * width],
+            );
+            let scale = w.iter().fold(
+                0.0f64,
+                |m, x| if x.is_finite() { m.max(x.abs()) } else { m },
+            );
+            // num_complex's inverse functions cancel at large |z| (sqrt(1 - z^2) + iz), which
+            // turns the last bit of the host's hypot and log into ~1e-11
+            let rtol = if width == 2 && name.starts_with("arc") {
+                1e-9
+            } else {
+                1e-13
+            };
+            let same = g.iter().zip(w).all(|(a, b)| {
+                (a.is_nan() && b.is_nan())
+                    || a == b
+                    || (a - b).abs() <= rtol * scale.max(a.abs().min(b.abs()))
+            });
+            if !same {
+                bad.push(format!(
+                    "{name}{:?}: module {g:?}, interpreter {w:?}",
+                    pts[k]
+                ));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} differences:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn math_functions_match_the_interpreter() {
+    let d = dir("math");
+    const REAL: [&str; 38] = [
+        "sin", "cos", "tan", "csc", "sec", "cot", "sinc", "sinh", "cosh", "tanh", "csch", "sech",
+        "coth", "arcsin", "arccos", "arctan", "arcsinh", "arccosh", "arctanh", "cbrt", "exp", "ln",
+        "log", "expm1", "log1p", "exp2", "log2", "erf", "erfc", "gamma", "loggamma", "Si", "Ci",
+        "Shi", "Chi", "arg", "power", "atan2",
+    ];
+    let xs = [
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        1.0,
+        -1.0,
+        2.0,
+        -2.5,
+        3.0,
+        7.25,
+        10.0,
+        30.0,
+        -40.0,
+        100.0,
+        170.5,
+        800.0,
+        -800.0,
+        1e-310,
+        1e9,
+        2e9,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let x = sw::var("x");
+    let y = sw::var("y");
+    let obs: Vec<sw::Expr> = REAL
+        .iter()
+        .map(|f| match *f {
+            "power" | "atan2" => sw::Expr::binary(f, &x, &y),
+            f => sw::Expr::unary(f, &x),
+        })
+        .collect();
+    let mut app = sw::Compiler::with_config(config(0))
+        .compile(&[x.clone(), y.clone()], &obs)
+        .unwrap();
+    let module = write_module(&d, "real", app.wasm().unwrap());
+    let pts: Vec<Vec<f64>> = xs.iter().map(|x| vec![*x, 0.5 - *x / 4.0]).collect();
+    let want = interpret(&mut app, &pts);
+    if let Some(got) = run(&module, "call", &pts, json!({})) {
+        agree(&got, &want, &REAL, 1, &pts);
+    }
+
+    // complex: a Symbolica model, each function of the first input (power: of both)
+    const COMPLEX: [&str; 30] = [
+        "sin", "cos", "tan", "csc", "sec", "cot", "sinc", "sinh", "cosh", "tanh", "csch", "sech",
+        "coth", "arcsin", "arccos", "arctan", "arcsinh", "arccosh", "arctanh", "sqrt", "cbrt",
+        "exp", "ln", "log", "arg", "power", "sin", "exp", "sqrt", "power",
+    ];
+    let rows: Vec<String> = COMPLEX
+        .iter()
+        .enumerate()
+        .map(|(k, f)| {
+            let args = if *f == "power" {
+                "[('param', 0), ('param', 1)]"
+            } else {
+                "[('param', 0)]"
+            };
+            format!("('fun', ('out', {k}), {f}, [], {args}, False)")
+        })
+        .collect();
+    let text = format!("([{}], 0, [])", rows.join(", "));
+    let opt = symbolica_opt(0, true);
+    let mut app = translate(&text, opt, None);
+    let module = write_module(&d, "complex", app.wasm().unwrap());
+    let zs: [(f64, f64); 22] = [
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (0.5, 0.25),
+        (-2.0, 3.0),
+        (3.0, -2.0),
+        (400.0, 1.0),
+        (1.0, 400.0),
+        (-800.0, 0.5),
+        (0.5, -800.0),
+        (30.0, 30.0),
+        (1e-300, 1e-300),
+        (1e200, 1e200),
+        (f64::INFINITY, 0.0),
+        (0.0, f64::INFINITY),
+        (f64::NEG_INFINITY, 1.0),
+        (f64::NAN, 0.0),
+        (-4.0, 0.0),
+        (0.0, -0.0),
+    ];
+    // exponents: 0, -1, 2 + i, 0.5, and the point itself
+    let ws = [(0.0, 0.0), (-1.0, 0.0), (2.0, 1.0), (0.5, 0.0), (-0.5, 2.0)];
+    let mut pts = Vec::new();
+    for (k, z) in zs.iter().enumerate() {
+        let w = ws[k % ws.len()];
+        // three complex inputs (`translate` declares 3); the third is unused
+        pts.push(vec![z.0, z.1, w.0, w.1, 0.0, 0.0]);
+    }
+    let want: Vec<Vec<f64>> = pts
+        .iter()
+        .map(|p| {
+            let mut outs = vec![0.0; 2 * COMPLEX.len()];
+            app.interpret(p, &mut outs);
+            outs
+        })
+        .collect();
+    if let Some(got) = run(&module, "evaluate", &pts, json!({})) {
+        agree(&got, &want, &COMPLEX, 2, &pts);
+        // 0^0 = 1 and 0^-1 is infinite (it was 0 for every exponent)
+        let (zero_zero, zero_minus_one) = (&got[0], &got[1]);
+        let p = 2 * 25;
+        assert_eq!(&zero_zero[p..p + 2], &[1.0, 0.0]);
+        assert!(
+            zero_minus_one[p].is_infinite(),
+            "{:?}",
+            &zero_minus_one[p..p + 2]
+        );
+        // tanh(400 + i) = 1 (it was NaN)
+        assert_eq!(got[9][2 * 9], 1.0);
+    }
+}
+
+// Symbolica instructions calling sliced functions: out0 = f(p0, p1, p2) + p0, out1 = g(p1)
+const SLICED: &str = "([\
+    ('external_fun', ('temp', 0), f, [('param', 0), ('param', 1), ('param', 2)]),\
+    ('external_fun', ('temp', 1), g, [('param', 1)]),\
+    ('add', ('out', 0), [('temp', 0), ('param', 0)], 0),\
+    ('assign', ('out', 1), ('temp', 1))\
+    ], 2, [])";
+
+fn sliced_defuns(complex: bool) -> sw::Defuns {
+    let mut df = sw::Defuns::new();
+    if complex {
+        type C = sw::Complex<f64>;
+        df.add_sliced_func("f", Box::new(|a: &[C]| a[0] * a[1] + a[2]))
+            .unwrap();
+        df.add_sliced_func("g", Box::new(|a: &[C]| a[0] * a[0] + C::new(1.0, -1.0)))
+            .unwrap();
+    } else {
+        df.add_sliced_func("f", Box::new(|a: &[f64]| a[0] * a[1] + a[2]))
+            .unwrap();
+        df.add_sliced_func("g", Box::new(|a: &[f64]| a[0] * a[0] + 1.0))
+            .unwrap();
+    }
+    df
+}
+
+#[test]
+fn sliced_functions_run_in_the_interpreter() {
+    for complex in [false, true] {
+        for opt_level in [0, 2] {
+            let opt = symbolica_opt(opt_level, complex);
+            let mut config = sw::Config::from_name("bytecode", opt).unwrap();
+            config.set_defuns(sliced_defuns(complex));
+            let mut app = sw::Compiler::with_config(config)
+                .translate(SLICED.to_string(), 3)
+                .unwrap();
+            for p in POINTS.iter() {
+                if complex {
+                    let z: Vec<sw::Complex<f64>> = p
+                        .iter()
+                        .map(|x| sw::Complex::new(*x + 0.5, *x * 0.25 - 1.0))
+                        .collect();
+                    let input: Vec<f64> = z.iter().flat_map(|z| [z.re, z.im]).collect();
+                    let mut outs = vec![0.0; 4];
+                    app.interpret(&input, &mut outs);
+                    let f = z[0] * z[1] + z[2] + z[0];
+                    let g = z[1] * z[1] + sw::Complex::new(1.0, -1.0);
+                    assert_eq!(outs, vec![f.re, f.im, g.re, g.im], "complex at {:?}", p);
+                } else {
+                    let mut outs = vec![0.0; 2];
+                    app.interpret(p, &mut outs);
+                    let want = vec![p[0] * p[1] + p[2] + p[0], p[1] * p[1] + 1.0];
+                    assert_eq!(outs, want, "real at {:?}", p);
+                }
+            }
+        }
+    }
+
+    // a module calling a closure needs the compiler built for WebAssembly
+    let mut config = sw::Config::from_name("wasm", symbolica_opt(2, false)).unwrap();
+    config.set_defuns(sliced_defuns(false));
+    match sw::Compiler::with_config(config).translate(SLICED.to_string(), 3) {
+        Ok(_) => panic!("a native build made a module calling a closure"),
+        Err(e) => assert!(e.to_string().contains("built for WebAssembly"), "{e}"),
+    }
+
+    // names of symjit's functions and operators are refused (no shadowing here)
+    let mut df = sw::Defuns::new();
+    for name in ["erf", "sin", "abs"] {
+        assert!(df
+            .add_sliced_func(name, Box::new(|a: &[f64]| a[0]))
+            .is_err());
+    }
+}
+
+/// The compiler built for WebAssembly (tests/sliced: the crate plus Rust closures) makes
+/// modules calling the closures; they run in its memory (js/symjit.mjs links them) and agree
+/// with the interpreter bit for bit.
+#[test]
+fn sliced_functions_run_in_webassembly() {
+    if !have("node") {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wasm32-sliced");
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--release",
+            "--offline",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--manifest-path",
+        ])
+        .arg(root.join("tests/sliced/Cargo.toml"))
+        .env("CARGO_TARGET_DIR", &target)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("wasm32-unknown-unknown") && err.contains("not installed") {
+            eprintln!("skipped: the wasm32-unknown-unknown target is not installed");
+            return;
+        }
+        panic!("{}", err);
+    }
+    let compiler = target.join("wasm32-unknown-unknown/release/symjit_wasm_sliced_test.wasm");
+
+    let mut cases = Vec::new();
+    let mut expected = Vec::new();
+    for complex in [false, true] {
+        for opt_level in [0, 2, 3] {
+            let opt = symbolica_opt(opt_level, complex);
+            let inputs: Vec<Vec<f64>> = POINTS
+                .iter()
+                .map(|p| {
+                    if complex {
+                        p.iter().flat_map(|x| [*x + 0.5, *x * 0.25 - 1.0]).collect()
+                    } else {
+                        p.to_vec()
+                    }
+                })
+                .collect();
+            let mut config = sw::Config::from_name("bytecode", opt).unwrap();
+            config.set_defuns(sliced_defuns(complex));
+            let mut app = sw::Compiler::with_config(config)
+                .translate(SLICED.to_string(), 3)
+                .unwrap();
+            let want: Vec<Vec<f64>> = inputs
+                .iter()
+                .map(|x| {
+                    let mut outs = vec![0.0; if complex { 4 } else { 2 }];
+                    app.interpret(x, &mut outs);
+                    outs
+                })
+                .collect();
+            expected.push(want);
+            cases.push(json!({
+                "name": format!("{}-O{}", if complex { "complex" } else { "real" }, opt_level),
+                "complex": complex, "opt": opt, "points": points(&inputs)
+            }));
+        }
+    }
+
+    let mut child = Command::new("node")
+        .arg(root.join("tests/sliced_test.mjs"))
+        .arg(&compiler)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"text": SLICED, "cases": cases})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["errors"], json!([]));
+    let results = answer["results"].as_array().unwrap();
+    assert_eq!(results.len(), expected.len());
+    for (a, e) in results.iter().zip(&expected) {
+        assert_eq!(bits(&obs(a)), bits(e), "{}", a["name"]);
     }
 }

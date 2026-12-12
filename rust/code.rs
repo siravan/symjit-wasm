@@ -53,6 +53,13 @@ pub enum Func {
         num_args: usize,
         complex: bool,
     },
+    /// a sliced function (`Defuns::add_sliced_func`, a Rust closure), as in symjit: called as
+    /// `f_scalar(env, args, num_args, result) -> bool` with its arguments in memory (the
+    /// `__Arg` stack slots); `f_scalar` and `env` are addresses of the compiling process
+    Slice {
+        f_scalar: *const std::ffi::c_void,
+        env: *const std::ffi::c_void,
+    },
     Recursive,
 }
 
@@ -64,6 +71,7 @@ impl Func {
             Func::UnaryCplx(f) => *f as usize as u64,
             Func::BinaryCplx(f) => *f as usize as u64,
             Func::PairedUnary(f) => *f as usize as u64,
+            Func::Slice { f_scalar, .. } => *f_scalar as usize as u64,
             Func::Import { .. } | Func::Recursive => 0,
         }
     }
@@ -393,8 +401,9 @@ impl VirtualTable {
         uniform() * x
     }
 
-    pub extern "C" fn arg(_x: f64) -> f64 {
-        0.0
+    // the phase of a real number: 0 or pi (pi for -0.0, NaN for NaN), as symjit 2.29.5
+    pub extern "C" fn arg(x: f64) -> f64 {
+        0.0f64.atan2(x)
     }
 
     /************** Complex Functions ***************/
