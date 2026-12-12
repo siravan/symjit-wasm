@@ -449,6 +449,28 @@ c.exp = (z) => {
     return fromPolar(Math.exp(re), im);
 };
 c.ln = (z) => [Math.log(norm(z)), carg(z)];
+// code.rs: e^z - 1 = (expm1(x) cos y - 2 sin^2(y/2), e^x sin y) for z = x + iy, which keeps
+// the low bits for small |z|; a real z gives (expm1(x), y), a non-finite one e^z - 1
+c.expm1 = (z) => {
+    const [x, y] = z;
+    if (y === 0) return [Math.expm1(x), y];
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        const e = c.exp(z);
+        return [e[0] - 1, e[1]];
+    }
+    const h = Math.sin(0.5 * y);
+    return [Math.expm1(x) * Math.cos(y) - 2 * h * h, Math.exp(x) * Math.sin(y)];
+};
+// code.rs: ln(1 + z) = (log1p(x (2 + x) + y^2) / 2, atan2(y, 1 + x)) for |x|, |y| < 0.5; a real
+// z >= -1 gives (log1p(x), y), anything else ln(1 + z)
+c.log1p = (z) => {
+    const [x, y] = z;
+    if (y === 0 && x >= -1) return [Math.log1p(x), y];
+    if (Math.abs(x) < 0.5 && Math.abs(y) < 0.5) {
+        return [0.5 * Math.log1p(x * (2 + x) + y * y), Math.atan2(y, 1 + x)];
+    }
+    return c.ln(add(ONE, z));
+};
 c.sqrt = (z) => {
     const [re, im] = z;
     if (im === 0) {
@@ -538,6 +560,7 @@ const COMPLEX = {
     cplx_arcsinh: unary(c.asinh), cplx_arccosh: unary(c.acosh), cplx_arctanh: unary(c.atanh),
     cplx_root: unary(c.sqrt), cplx_cbrt: unary(c.cbrt),
     cplx_exp: unary(c.exp), cplx_ln: unary(c.ln), cplx_log: unary(c.ln),
+    cplx_expm1: unary(c.expm1), cplx_log1p: unary(c.log1p),
     // num_complex: ln(z) / ln 10, each part divided by the real constant
     cplx_log10: unary((z) => c.ln(z).map((v) => v / Math.LN10)),
     cplx_arg: unary((z) => [carg(z), 0]),

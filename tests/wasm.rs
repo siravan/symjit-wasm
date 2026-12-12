@@ -1086,10 +1086,10 @@ fn math_functions_match_the_interpreter() {
     }
 
     // complex: a Symbolica model, each function of the first input (power: of both)
-    const COMPLEX: [&str; 30] = [
+    const COMPLEX: [&str; 32] = [
         "sin", "cos", "tan", "csc", "sec", "cot", "sinc", "sinh", "cosh", "tanh", "csch", "sech",
         "coth", "arcsin", "arccos", "arctan", "arcsinh", "arccosh", "arctanh", "sqrt", "cbrt",
-        "exp", "ln", "log", "arg", "power", "sin", "exp", "sqrt", "power",
+        "exp", "ln", "log", "arg", "power", "sin", "exp", "sqrt", "power", "expm1", "log1p",
     ];
     let rows: Vec<String> = COMPLEX
         .iter()
@@ -1107,7 +1107,7 @@ fn math_functions_match_the_interpreter() {
     let opt = symbolica_opt(0, true);
     let mut app = translate(&text, opt, None);
     let module = write_module(&d, "complex", app.wasm().unwrap());
-    let zs: [(f64, f64); 22] = [
+    let zs: [(f64, f64); 25] = [
         (0.0, 0.0),
         (-0.0, 0.0),
         (1.0, 0.0),
@@ -1130,6 +1130,10 @@ fn math_functions_match_the_interpreter() {
         (f64::NAN, 0.0),
         (-4.0, 0.0),
         (0.0, -0.0),
+        // expm1 and log1p near 0 and -1
+        (1e-10, 2e-10),
+        (0.25, -0.375),
+        (-1.0, 1e-8),
     ];
     // exponents: 0, -1, 2 + i, 0.5, and the point itself
     let ws = [(0.0, 0.0), (-1.0, 0.0), (2.0, 1.0), (0.5, 0.0), (-0.5, 2.0)];

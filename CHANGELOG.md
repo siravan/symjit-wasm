@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- Complex `expm1` and `log1p` (`cplx_expm1`, `cplx_log1p`), as in symjit 2.29.7: in
+  `rust/code.rs` for the interpreter and in `js/symjit.mjs` for modules. Both keep their
+  accuracy for small |z|, where `exp(z) - 1` and `ln(1 + z)` lose it. Complex models that
+  used them failed to compile before. The Node test now compares 32 complex functions with the
+  interpreter, with points near 0 and -1.
+
 ## 0.3.2 (2026-12-12)
 
 Together with 0.2.1 to 0.3.1, this release answers the bug report and feature requests on
