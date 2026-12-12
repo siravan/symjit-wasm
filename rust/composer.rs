@@ -124,9 +124,11 @@ impl DirectTranslator {
         match slot {
             Slot::Const(idx) => {
                 let n = 2 * *idx as u32;
-                if n as usize > self.consts.len() {
+                if n as usize + 1 >= self.consts.len() {
                     return Err(anyhow!(
-                        "constant not found. Make sure constants are defined first."
+                        "constant {} is not defined ({} constants; define constants first)",
+                        idx,
+                        self.consts.len() / 2
                     ));
                 }
                 if self.consts[(n + 1) as usize] == 0.0 {
@@ -190,7 +192,7 @@ impl DirectTranslator {
     fn is_minus_one(&self, slot: &Slot) -> bool {
         if let Slot::Const(idx) = slot {
             let n = 2 * *idx;
-            self.consts[n] == -1.0 && self.consts[n + 1] == 0.0
+            self.consts.get(n) == Some(&-1.0) && self.consts.get(n + 1) == Some(&0.0)
         } else {
             false
         }

@@ -28,7 +28,8 @@ Based on [symjit](https://github.com/siravan/symjit) 2.29.5, with the WebAssembl
   define as that kind; since
   0.2.2 a `.sjb` file holds its body's length and ends with a checksum, and a corrupt file is an
   error; since 0.3.1 the MIR of a loaded file (`.sjb` or JSON) is validated before the generator
-  or the interpreter runs it (symjit 2.29.5's `Mir::validate`);
+  or the interpreter runs it (symjit 2.29.5's `Mir::validate`); since 0.3.2 bad Symbolica
+  text is an error instead of a panic;
 * the C interface (`rust/sympy.rs`, used by the compiler in the browser) is behind the feature
   `sympy`, off by default.
 

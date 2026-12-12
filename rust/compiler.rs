@@ -138,7 +138,8 @@ impl Compiler {
 
 impl Application {
     /// Evaluates the model at one point on the bytecode interpreter: `args` are the
-    /// parameters of a Symbolica or `Composer` model, `outs` its outputs.
+    /// parameters of a Symbolica or `Composer` model, `outs` its outputs. The outputs are NaN
+    /// if it cannot run the program (see `try_interpret`).
     pub fn interpret<T>(&mut self, args: &[T], outs: &mut [T])
     where
         T: Element,
@@ -150,12 +151,20 @@ impl Application {
         let outs = unsafe {
             std::slice::from_raw_parts_mut(outs.as_mut_ptr() as *mut f64, k * outs.len())
         };
+        if self.try_interpret(args, outs).is_err() {
+            outs.fill(f64::NAN);
+        }
+    }
 
+    /// Runs the bytecode interpreter on `args` (f64 values; complex numbers as pairs): an error
+    /// for a program it cannot run (a compressed program, an undefined function, recursion
+    /// deeper than `MAX_RECURSION`).
+    pub fn try_interpret(&mut self, args: &[f64], outs: &mut [f64]) -> Result<()> {
         // `Ret`, `Temp` and every register the binary MIR can encode (`Gen(0)` to `Gen(63)`)
         let mut regs = [0.0; 66];
         self.bytecode
             .mir
-            .exec_instruction(outs, &mut self.bytecode.stack, &mut regs, args);
+            .exec_instruction(outs, &mut self.bytecode.stack, &mut regs, args)
     }
 
     pub fn interpret_matrix(&mut self, args: &[f64], outs: &mut [f64], n: usize) {
@@ -763,7 +772,12 @@ impl IndirectTranslator {
                 }
             }
             Slot::Param(idx) => Ok(Slot::Param(*idx)),
-            Slot::Const(idx) => Ok(Slot::Const(*idx)),
+            Slot::Const(idx) if *idx < self.consts.len() => Ok(Slot::Const(*idx)),
+            Slot::Const(idx) => Err(anyhow!(
+                "constant {} is not defined ({} constants; define constants first)",
+                idx,
+                self.consts.len()
+            )),
             Slot::Static(_) | Slot::Arg(_) => Err(anyhow!("Undefined Static/Arg.")),
         }
     }

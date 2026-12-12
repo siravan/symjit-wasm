@@ -2,6 +2,7 @@
 //! the tests): `Mir::exec_instruction` runs the code on an array of registers, the model
 //! memory, the stack and the parameters.
 
+use anyhow::{anyhow, Result};
 use num_complex::Complex;
 use num_traits::identities::Zero;
 
@@ -14,6 +15,12 @@ use super::super::utils::{bool_to_f64, Reg};
 /// symjit's trampoline of a sliced function: (env, args, num_args, result) -> bool
 type SlicedFunc =
     unsafe extern "C" fn(*const std::ffi::c_void, *const f64, usize, *mut f64) -> bool;
+
+/// how deep recursive calls (`@self`, a function of `Defuns::add_self`) may nest in the
+/// interpreter: a deeper call is an error. symjit allows 1024 (about 600 bytes of stack per
+/// call in a release build); here 256, as WebAssembly programs get 1 MB of stack (Rust's
+/// wasm32 default) and debug builds use several KB per call.
+pub const MAX_RECURSION: usize = 256;
 
 impl Mir {
     fn get(regs: &[f64], r: Reg) -> f64 {
@@ -181,13 +188,37 @@ impl Mir {
         Self::set(regs, yd, val.im);
     }
 
+    /// Runs the program on the model memory `mem` (outputs), the stack, the registers and the
+    /// parameters. A recursive call (`@self`) runs the program again with the arguments as its
+    /// parameters, as the modules do, up to `MAX_RECURSION` deep. Errors: a program the
+    /// interpreter cannot run (compressed programs: `LoadArgs`, `SaveArgs`), a function or label
+    /// that is not defined, or recursion too deep.
     pub fn exec_instruction(
         &self,
         mem: &mut [f64],
         stack: &mut [f64],
         regs: &mut [f64],
         params: &[f64],
-    ) {
+    ) -> Result<()> {
+        self.exec_at_depth(mem, stack, regs, params, 0)
+    }
+
+    // the address of a label (`ip` before its instruction)
+    fn target(&self, label: &str) -> Result<usize> {
+        match self.labels.get(label) {
+            Some(&ip) if ip > 0 => Ok(ip - 1),
+            _ => Err(anyhow!("label {} is not defined", label)),
+        }
+    }
+
+    fn exec_at_depth(
+        &self,
+        mem: &mut [f64],
+        stack: &mut [f64],
+        regs: &mut [f64],
+        params: &[f64],
+        depth: usize,
+    ) -> Result<()> {
         let mut ip: usize = 0;
         let prog: Vec<Instruction> = self.code.iter().collect();
         let n = prog.len();
@@ -260,18 +291,17 @@ impl Mir {
                 Instruction::LoadConst { dst, idx } => {
                     Self::set(regs, *dst, self.consts[*idx as usize]);
                 }
-                Instruction::LoadArgs { .. } => {
-                    unimplemented!()
+                Instruction::LoadArgs { .. } | Instruction::SaveArgs { .. } => {
+                    return Err(anyhow!(
+                        "the interpreter does not run compressed programs (compress = true)"
+                    ));
                 }
-                Instruction::SaveArgs { .. } => {
-                    unimplemented!()
-                }
-                Instruction::Call { label, num_args: 0 } => {
+                Instruction::Call { label, num_args: 0 } if self.labels.contains_key(label) => {
                     returns.push(ip);
-                    ip = *self.labels.get(label).unwrap() - 1;
+                    ip = self.target(label)?;
                 }
                 Instruction::Call { label, num_args } => {
-                    let f = self.find_op(label).unwrap();
+                    let f = self.find_op(label)?;
                     match &f {
                         Func::Unary(p) => Self::set(regs, Reg::Ret, p(Self::get(regs, Reg::Left))),
                         Func::Binary(p) => Self::set(
@@ -334,7 +364,30 @@ impl Mir {
                             Self::set(regs, Reg::Ret, val.re);
                             Self::set(regs, Reg::Temp, val.im);
                         }
-                        Func::Recursive => unimplemented!(),
+                        Func::Recursive => {
+                            if depth >= MAX_RECURSION {
+                                return Err(anyhow!(
+                                    "recursion deeper than {} calls (`{}`)",
+                                    MAX_RECURSION,
+                                    label
+                                ));
+                            }
+                            // as the modules: the arguments in the `__Arg` slots are the
+                            // parameters of the call, and its output is the result
+                            let k = if self.config.is_complex() { 2 } else { 1 };
+                            let args = stack
+                                .get(SPILL_AREA..SPILL_AREA + k * *num_args)
+                                .ok_or_else(|| anyhow!("{} arguments: no room", num_args))?
+                                .to_vec();
+                            let mut out = vec![0.0; mem.len().max(2)];
+                            let mut frame = vec![0.0; stack.len()];
+                            let mut r = vec![0.0; regs.len()];
+                            self.exec_at_depth(&mut out, &mut frame, &mut r, &args, depth + 1)?;
+                            Self::set(regs, Reg::Ret, out[0]);
+                            if k == 2 {
+                                Self::set(regs, Reg::Temp, out[1]);
+                            }
+                        }
                     }
                 }
                 Instruction::Fused { op, dst, a, b, c } => {
@@ -362,15 +415,19 @@ impl Mir {
                     )
                 }
                 Instruction::Label { .. } => {}
-                Instruction::Branch { label } if label == ".ret" => ip = returns.pop().unwrap(),
-                Instruction::Branch { label } => ip = *self.labels.get(label).unwrap() - 1,
+                Instruction::Branch { label } if label == ".ret" => {
+                    ip = returns
+                        .pop()
+                        .ok_or_else(|| anyhow!("a return outside a subroutine"))?
+                }
+                Instruction::Branch { label } => ip = self.target(label)?,
                 Instruction::BranchIf {
                     cond,
                     label,
                     is_else,
                 } => {
                     if (Self::get(regs, *cond) == 0.0) ^ is_else {
-                        ip = *self.labels.get(label).unwrap() - 1
+                        ip = self.target(label)?
                     }
                 }
                 Instruction::LoadMath { op, dst, s1, loc } => {
@@ -392,5 +449,7 @@ impl Mir {
 
             ip += 1;
         }
+
+        Ok(())
     }
 }
