@@ -151,7 +151,8 @@ impl Application {
             std::slice::from_raw_parts_mut(outs.as_mut_ptr() as *mut f64, k * outs.len())
         };
 
-        let mut regs = [0.0; 32];
+        // `Ret`, `Temp` and every register the binary MIR can encode (`Gen(0)` to `Gen(63)`)
+        let mut regs = [0.0; 66];
         self.bytecode
             .mir
             .exec_instruction(outs, &mut self.bytecode.stack, &mut regs, args);

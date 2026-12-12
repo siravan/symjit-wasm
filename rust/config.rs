@@ -1390,14 +1390,16 @@ impl Storage for Config {
             _ => return Err(anyhow!("invalid compiler type value.")),
         };
 
-        Ok(Config {
+        let loaded = Config {
             opt,
             opt_ext,
             ty,
             df: config.df.clone(),
             stack,
             args,
-        })
+        };
+        loaded.check_loaded()?;
+        Ok(loaded)
     }
 
     /// the configuration as symjit.toml spells it, every option as set (`to_exact_toml`)
@@ -1408,6 +1410,8 @@ impl Storage for Config {
     /// the configuration `save_json` wrote; the defined functions are `config`'s
     fn load_json(value: &serde_json::Value, config: &Self, _version: usize) -> Result<Self> {
         let c: ConfigToml = serde_json::from_value(value.clone())?;
-        Self::from_exact_toml(&c, config.df.clone())
+        let loaded = Self::from_exact_toml(&c, config.df.clone())?;
+        loaded.check_loaded()?;
+        Ok(loaded)
     }
 }

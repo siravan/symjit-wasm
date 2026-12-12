@@ -193,7 +193,13 @@ impl Application {
 
     fn compile_bytecode(mir: Mir, prog: &mut Program) -> Result<CompiledMir> {
         let mem: Vec<f64> = vec![0.0; prog.mem_size()];
-        let stack: Vec<f64> = vec![0.0; prog.builder.stack_size()];
+        // every slot `Mir::validate` allows (the spill area and `__Arg` slots, `Config::fixed`,
+        // even if the program counts fewer)
+        let size = prog
+            .builder
+            .stack_size()
+            .max(prog.config().fixed() as usize);
+        let stack: Vec<f64> = vec![0.0; size];
 
         Ok(CompiledMir::new(mir, mem, stack))
     }
@@ -393,6 +399,8 @@ impl Application {
         config: &Config,
     ) -> Result<(Program, HashSet<Loc>, Mir)> {
         let parts = Self::read_parts(stream, config)?;
+        // outside generators trust the MIR as this crate's do
+        parts.mir.validate(&parts.prog)?;
         Ok((parts.prog, parts.reals, parts.mir))
     }
 
@@ -488,6 +496,11 @@ impl Application {
                 "sjb files with complexified IR cannot be read back."
             ));
         }
+
+        // the code generator and the interpreter trust the MIR: a corrupt or hand-made file is
+        // refused here
+        mir.validate(&prog)?;
+
         Application::with_mir(prog, reals, mir)
     }
 

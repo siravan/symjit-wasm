@@ -27,7 +27,8 @@ Based on [symjit](https://github.com/siravan/symjit) 2.29.5, with the WebAssembl
   every function it calls, and loading refuses a file whose functions the configuration does not
   define as that kind; since
   0.2.2 a `.sjb` file holds its body's length and ends with a checksum, and a corrupt file is an
-  error;
+  error; since 0.3.1 the MIR of a loaded file (`.sjb` or JSON) is validated before the generator
+  or the interpreter runs it (symjit 2.29.5's `Mir::validate`);
 * the C interface (`rust/sympy.rs`, used by the compiler in the browser) is behind the feature
   `sympy`, off by default.
 
@@ -66,4 +67,5 @@ to WebAssembly).
 The tests (`tests/wasm.rs`) compile models, validate the modules with `wasm-validate`, run
 them in Node and compare them with symjit's JIT (the `symjit` crate, a native-only dev-dependency)
 and with the interpreter; one test builds the crate for `wasm32-unknown-unknown` and compiles
-models with it in Node.
+models with it in Node. `tests/load_fuzz.rs` loads and runs corrupt saved applications, which
+must be errors, never panics or aborts (`SYMJIT_LOAD_FUZZ=N` cases per test, 2000 by default).

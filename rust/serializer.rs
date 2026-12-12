@@ -1057,9 +1057,21 @@ impl MirIterator {
 
     fn num(&mut self, b: u8) -> Result<u32> {
         let num_bytes: u8 = b & 15;
+        // a u32: the writer puts at most 5 bytes (from 2^31 on, the fifth one 0); a corrupt
+        // count would shift past its width
+        if num_bytes > 5 {
+            return Err(anyhow!("a number of {} bytes", num_bytes));
+        }
         let mut val: u32 = 0;
         for i in 0..num_bytes {
-            val += (self.pop()? as u32) << (8 * i);
+            let b = self.pop()? as u32;
+            if i == 4 {
+                if b != 0 {
+                    return Err(anyhow!("a number above u32"));
+                }
+            } else {
+                val |= b << (8 * i);
+            }
         }
         Ok(val)
     }

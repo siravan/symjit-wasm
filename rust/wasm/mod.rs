@@ -1258,6 +1258,9 @@ impl Generator for WasmGenerator {
     ) {
         // the whole model memory: an ODE writes its diffs after the observables
         let frame_mem = align_stack(8 * ((count_states + count_obs) as u32).max(self.mem_size));
+        // every slot `Mir::validate` allows: the program's, and the spill area and `__Arg`
+        // slots (`Config::fixed`) even if the program counts fewer
+        let cap = cap.max(self.config.fixed() as usize);
         let frame_stack = align_stack(8 * cap as u32);
         self.frame_bytes = frame_mem + frame_stack;
         self.count_states = count_states as u32;

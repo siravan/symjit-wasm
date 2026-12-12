@@ -39,7 +39,10 @@ All of symjit's front ends produce modules:
   kind is an error. Since
   0.2.2 (with symjit 2.29.5) the body follows its length and ends with an FNV-1a checksum,
   checked before parsing; the MIR is decoded strictly (an undecodable instruction is an error
-  instead of the end of the program).
+  instead of the end of the program). Since 0.3.1 the loaded MIR is validated (`Mir::validate`,
+  from symjit 2.29.5): registers, locations, constants, labels, functions, subroutines, argument
+  counts, and counts far beyond what the code uses are checked, so that a corrupt or hand-made
+  file is an error instead of a panic, an abort or a module writing outside its frame.
 
 Symbolica instructions with a loop (a backward `goto` whose temporaries carry values from one
 iteration to the next) need the direct translator (`Config::set_direct`, option bit 0x4000,
