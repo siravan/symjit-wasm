@@ -34,8 +34,7 @@ All of symjit's front ends produce modules:
   crate 0.2.1) a file names its writer (`Application::PRODUCER`, `sjb_producer`), holds the
   configuration's extended options (`Config::opt_ext`) and the kind of each function it calls
   (`Config::call_kind`): `unary`, `binary`, `unary_complex`, `binary_complex` (imported here),
-  `builtin`, `self`, `sliced` (`Defuns::add_sliced_func`) and symjit's `applet`, which is not
-  supported. Loading checks them against the `Defuns` given: a missing function or one of another
+  `builtin`, `self`, `sliced` (`Defuns::add_sliced_func`) and `applet` (`Defuns::add_applet`). Loading checks them against the `Defuns` given: a missing function or one of another
   kind is an error. Since
   0.2.2 (with symjit 2.29.5) the body follows its length and ends with an FNV-1a checksum,
   checked before parsing; the MIR is decoded strictly (an undecodable instruction is an error
@@ -58,7 +57,8 @@ constants; real and complex arithmetic (including `stable_math`); powers, `sqrt`
 roundings; comparisons, `And`/`Or`/`Not`, `Min`/`Max`, `Piecewise`; the loops, if/else blocks
 and gotos of Symbolica evaluators and `Composer` programs; `Sum`/`Product` loops; math functions
 and user-defined functions, imported from the host; sliced functions (Rust closures,
-`Defuns::add_sliced_func`); recursive calls (`Defuns::add_self`).
+`Defuns::add_sliced_func`); applets (other compiled models, `Defuns::add_applet`); recursive
+calls (`Defuns::add_self`).
 
 Not supported: compression mode (`compress` has no effect here) and the SIMD, thread and
 fast-complex options of symjit (they have no effect: a module evaluates one point per call).
@@ -147,6 +147,32 @@ compiler.exports.finalize_defuns(df); // after the models
 `sliced_functions_run_in_webassembly`. A shared module's addresses are those of the instance
 that compiled it: its bytes cannot run in another instance or be saved for later.
 
+## Applets (models calling models)
+
+As in symjit, `Defuns::add_applet` lets a model call another compiled model, sealed by
+`Application::seal`:
+
+```rust
+let f = inner.compile()?.seal()?;   // f(x, y): its arguments are its parameters
+let mut df = Defuns::new();
+df.add_applet("f", f);
+config.set_defuns(df);              // the model calls `f` like any function
+```
+
+The applet's code becomes a function of the calling module (`applet1`, `applet2`, ... beside
+`run`): no import, nothing for the host to link. An applet called by several models, or by
+the model and by another applet, is included once; its user-defined functions are imports of
+the calling module (listed in `user`), and an applet calling sliced functions makes the module
+shared. Each applet keeps its own `run`-like frame on the module's stack, which is sized for
+the deepest chain of calls. The interpreter runs the applet's MIR.
+
+An applet is called as symjit's native code calls one, and as a model calls itself
+(`add_self`): its arguments in the caller's `__Arg` stack slots are its parameters, it runs in
+direct mode with its model memory at the start of the caller's stack frame, and its output is
+the result. Compiling a model that calls it checks that the applet is real or complex as the
+model is, has one output (re, im if complex), no states, and a model memory of at most 16 values
+(the spill area it is written to).
+
 ## Module interface
 
 ```wat
@@ -159,6 +185,7 @@ that compiled it: its bytes cannot run in another instance or be saved for later
 (func (export "run") (param $mem i32) (param $states i32) (param $idx i32)
                      (param $params i32) (result i32))
 (func (export "fast") (param $x0 f64) ... (result f64))   ;; some models
+(func $applet1 (param i32 i32 i32 i32) (result i32))       ;; applets, as `run` (not exported)
 ;; custom section "symjit": the call shape (JSON)
 ```
 

@@ -388,6 +388,34 @@ impl Mir {
                                 Self::set(regs, Reg::Temp, out[1]);
                             }
                         }
+                        // an applet, as the modules call it: its MIR in direct mode, the
+                        // arguments in the `__Arg` slots its parameters, its output the result
+                        // (its calls count towards MAX_RECURSION)
+                        Func::App(applet) => {
+                            if depth >= MAX_RECURSION {
+                                return Err(anyhow!(
+                                    "calls deeper than {} (`{}`)",
+                                    MAX_RECURSION,
+                                    label
+                                ));
+                            }
+                            applet.check_call(label, &self.config)?;
+                            let k = if self.config.is_complex() { 2 } else { 1 };
+                            let args = stack
+                                .get(SPILL_AREA..SPILL_AREA + k * *num_args)
+                                .ok_or_else(|| anyhow!("{} arguments: no room", num_args))?
+                                .to_vec();
+                            let mut out = vec![0.0; applet.mem_size.max(2)];
+                            let mut frame = vec![0.0; applet.stack_len];
+                            let mut r = vec![0.0; regs.len()];
+                            applet
+                                .mir
+                                .exec_at_depth(&mut out, &mut frame, &mut r, &args, depth + 1)?;
+                            Self::set(regs, Reg::Ret, out[0]);
+                            if k == 2 {
+                                Self::set(regs, Reg::Temp, out[1]);
+                            }
+                        }
                     }
                 }
                 Instruction::Fused { op, dst, a, b, c } => {

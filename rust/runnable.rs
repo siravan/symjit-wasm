@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use super::applet::Applet;
-use super::code::Func;
 use super::complexify::Complexifier;
 use super::mir as mir_mod;
 use super::config::Config;
@@ -12,7 +12,7 @@ use super::mir::{CompiledMir, Mir};
 use super::model::Program;
 use super::symbol::Loc;
 use super::utils::*;
-use super::wasm::{custom_section, WasmGenerator, SHAPE_SECTION};
+use super::wasm::{custom_section, WasmCode, WasmGenerator, SHAPE_SECTION};
 
 #[derive(Debug, PartialEq, Copy, Clone)]
 pub enum CompilerType {
@@ -27,6 +27,9 @@ pub struct Application {
     pub config: Config,
     /// the WebAssembly module (None for `ty = "bytecode"`)
     pub wasm: Option<Vec<u8>>,
+    /// `run` before the module is assembled, for the modules of models that call this one
+    /// (`seal`, `Defuns::add_applet`); None for `ty = "bytecode"`
+    pub(crate) code: Option<Arc<WasmCode>>,
     pub bytecode: CompiledMir,
     pub reals: HashSet<Loc>,
     /// the MIR before `Complexifier` (complex models), saved in `.sjb` files
@@ -82,10 +85,11 @@ impl Application {
             mir = complexified;
         }
 
-        let wasm = if config.is_wasm() {
-            Some(Self::compile_wasm(&mir, &mut prog)?)
+        let (wasm, code) = if config.is_wasm() {
+            let (wasm, code) = Self::compile_wasm(&mir, &mut prog)?;
+            (Some(wasm), Some(code))
         } else {
-            None
+            (None, None)
         };
 
         // bytecode takes the ownership of mir
@@ -95,6 +99,7 @@ impl Application {
             prog,
             config,
             wasm,
+            code,
             bytecode,
             reals,
             original,
@@ -139,7 +144,7 @@ impl Application {
         self.count_params == 0 && self.count_obs == 1 && self.count_diffs == 0
     }
 
-    fn compile_wasm(mir: &Mir, prog: &mut Program) -> Result<Vec<u8>> {
+    fn compile_wasm(mir: &Mir, prog: &mut Program) -> Result<(Vec<u8>, Arc<WasmCode>)> {
         let mut generator = WasmGenerator::new(prog.config().clone());
         generator.set_mem_size(prog.mem_size());
         if prog.count_params == 0 && prog.count_obs == 1 && prog.count_diffs == 0 {
@@ -154,19 +159,15 @@ impl Application {
         )?;
         generator.check()?;
         // the imports the host must supply: the user's functions, also those named like a
-        // math function (they shadow it)
-        let user: Vec<String> = match &prog.config().df {
-            Some(df) => generator
-                .imported_names()
-                .into_iter()
-                .filter(|name| matches!(df.funcs.get(name), Some(Func::Import { .. })))
-                .collect(),
-            None => Vec::new(),
-        };
+        // math function (they shadow it), the applets' included
+        let user = generator.user_imports();
+        let code = generator
+            .code()
+            .ok_or_else(|| anyhow!("the WebAssembly module was not built"))?;
         let mut module = generator.bytes();
         let shape = Self::shape(prog, &user);
         custom_section(&mut module, SHAPE_SECTION, shape.as_bytes());
-        Ok(module)
+        Ok((module, code))
     }
 
     /// The shape of the module's calls, as JSON (its custom section `symjit`): the counts of
@@ -303,8 +304,7 @@ impl Application {
     /// Checks the calls of a loaded program against its configuration's functions (the
     /// `Defuns` of the configuration passed to `load`): every function a saved application calls
     /// must be defined, as the same kind of function it was compiled for (a sliced function as
-    /// a sliced one, `Defuns::add_sliced_func`). symjit's applets are not supported: a file of
-    /// symjit that calls one is refused. `calls` is the saved table
+    /// a sliced one, `Defuns::add_sliced_func`; an applet as an applet). `calls` is the saved table
     /// (version 5), or None for older files, which are checked for undefined functions only.
     fn check_calls(
         prog: &Program,
@@ -349,10 +349,11 @@ impl Application {
                 )
             } else if saved == "applet" {
                 anyhow!(
-                    "the saved application{} calls `{}` as an applet, which symjit-wasm does \
-                     not support",
+                    "the saved application{} calls `{}` as an applet, but the configuration \
+                     defines it as {} (Defuns::add_applet defines it)",
                     by,
-                    name
+                    name,
+                    now
                 )
             } else if saved == "sliced" {
                 anyhow!(

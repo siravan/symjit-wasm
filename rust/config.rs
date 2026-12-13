@@ -568,8 +568,8 @@ impl Config {
     /// The kind of function a call of `op` reaches, as saved applications record it (sjb
     /// version 5, symjit 2.29.5) and `Application::load` checks it: `builtin`, the user's `unary`,
     /// `binary`, `unary_complex`, `binary_complex` (this crate's user functions, imported by the
-    /// module), `sliced` (a closure, `Defuns::add_sliced_func`), `self`, or `undefined`. symjit
-    /// also writes `applet`, which this crate cannot define: such a file is refused.
+    /// module), `sliced` (a closure, `Defuns::add_sliced_func`), `applet` (`Defuns::add_applet`),
+    /// `self`, or `undefined`.
     pub fn call_kind(&self, op: &str) -> &'static str {
         if op == "@self" {
             return "self";
@@ -598,6 +598,7 @@ impl Config {
             Some(Func::BinaryCplx(_)) => "binary_complex",
             Some(Func::PairedUnary(_)) => "paired",
             Some(Func::Slice { .. }) => "sliced",
+            Some(Func::App(_)) => "applet",
             Some(Func::Recursive) => "self",
             None => {
                 let builtin = VirtualTable::from_str(op).is_ok()
@@ -789,7 +790,7 @@ impl Config {
         if op == "@self" {
             true
         } else if let Some(df) = &self.df {
-            matches!(df.funcs.get(op), Some(Func::Slice { .. }))
+            matches!(df.funcs.get(op), Some(Func::Slice { .. } | Func::App(_)))
         } else {
             false
         }
@@ -797,14 +798,14 @@ impl Config {
 
     /// Whether a call of `op` passes its arguments in registers (the built-in functions and
     /// the user's declared functions, imported by the module) rather than in the `__Arg` slots
-    /// (sliced functions, recursive calls). The user's function decides, if there is one, so
+    /// (sliced functions, applets, recursive calls). The user's function decides, if there is one, so
     /// that it can shadow a built-in function of either kind.
     pub fn call_by_register(&self, op: &str) -> bool {
         if op == "@self" {
             return false;
         }
         match self.user_func(op) {
-            Some(Func::Slice { .. } | Func::Recursive) => false,
+            Some(Func::Slice { .. } | Func::App(_) | Func::Recursive) => false,
             Some(_) => true,
             None => VirtualTable::from_str(op).is_ok() || op.starts_with("composer_"),
         }
@@ -836,7 +837,7 @@ impl Config {
         if op == "@self" {
             true
         } else if let Some(df) = &self.df {
-            matches!(df.funcs.get(op), Some(Func::Recursive))
+            matches!(df.funcs.get(op), Some(Func::App(_) | Func::Recursive))
         } else {
             false
         }
