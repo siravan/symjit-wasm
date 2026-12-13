@@ -1598,3 +1598,429 @@ fn log_is_natural_through_the_composer() {
         assert!(same, "{tag}: {got:?} != {w:?}");
     }
 }
+
+/****************************** applets ******************************/
+
+// The models of symjit's tests/funcs.rs, in both crates: f(x, y) = x y (an applet), g(x, y) =
+// f(x, x) + y (an applet calling f), and a model calling both:
+//   t0 = f(p0, 7 - 2i), t1 = g(t0, p1), out0 = t0 + t1
+macro_rules! applet_models {
+    ($c:ident, $config:expr) => {{
+        use $c::Composer;
+        let config: $c::Config = $config;
+
+        let mut t = $c::Translator::new(config.clone());
+        t.set_num_params(2);
+        t.append_mul(
+            &$c::Slot::Out(0),
+            &[$c::Slot::Param(0), $c::Slot::Param(1)],
+            0,
+        )
+        .unwrap();
+        let f = t.compile().unwrap().seal().unwrap();
+
+        let mut df = $c::Defuns::new();
+        df.add_applet("f", f.clone());
+        let mut c = config.clone();
+        c.set_defuns(df);
+        let mut t = $c::Translator::new(c);
+        t.set_num_params(2);
+        t.append_fun(
+            &$c::Slot::Temp(0),
+            "f",
+            &[$c::Slot::Param(0), $c::Slot::Param(0)],
+            false,
+        )
+        .unwrap();
+        t.append_add(
+            &$c::Slot::Out(0),
+            &[$c::Slot::Temp(0), $c::Slot::Param(1)],
+            0,
+        )
+        .unwrap();
+        let g = t.compile().unwrap().seal().unwrap();
+
+        let mut df = $c::Defuns::new();
+        df.add_applet("f", f);
+        df.add_applet("g", g);
+        let mut c = config;
+        c.set_defuns(df);
+        let mut t = $c::Translator::new(c);
+        t.set_num_params(2);
+        let k = t.append_constant($c::Complex::new(7.0, -2.0)).unwrap();
+        t.append_fun(
+            &$c::Slot::Temp(0),
+            "f",
+            &[$c::Slot::Param(0), $c::Slot::Const(k)],
+            false,
+        )
+        .unwrap();
+        t.append_fun(
+            &$c::Slot::Temp(1),
+            "g",
+            &[$c::Slot::Temp(0), $c::Slot::Param(1)],
+            false,
+        )
+        .unwrap();
+        t.append_add(
+            &$c::Slot::Out(0),
+            &[$c::Slot::Temp(0), $c::Slot::Temp(1)],
+            0,
+        )
+        .unwrap();
+        t.compile().unwrap()
+    }};
+}
+
+fn applet_inputs(complex: bool) -> Vec<Vec<f64>> {
+    POINTS
+        .iter()
+        .map(|p| {
+            if complex {
+                vec![p[0], p[1], p[2], -p[0]]
+            } else {
+                vec![p[0], p[1]]
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn applets_match_the_jit() {
+    let d = dir("applets");
+    let mut requests = Vec::new();
+    let mut want = Vec::new();
+    for complex in [false, true] {
+        for direct in [false, true] {
+            for opt_level in [0, 2, 3] {
+                let opt = symbolica_opt(opt_level, complex);
+                let tag = format!("c{}-d{}-o{}", complex as u8, direct as u8, opt_level);
+
+                let mut config = symjit::Config::from_name("native", opt).unwrap();
+                config.set_direct(direct);
+                let jit = applet_models!(symjit, config);
+                let inputs = applet_inputs(complex);
+                let reference: Vec<Vec<f64>> = inputs
+                    .iter()
+                    .map(|p| {
+                        if complex {
+                            let args = [
+                                symjit::Complex::new(p[0], p[1]),
+                                symjit::Complex::new(p[2], p[3]),
+                            ];
+                            let mut outs = [symjit::Complex::new(0.0, 0.0)];
+                            jit.evaluate(&args, &mut outs);
+                            vec![outs[0].re, outs[0].im]
+                        } else {
+                            let mut outs = [0.0];
+                            jit.evaluate(p, &mut outs);
+                            outs.to_vec()
+                        }
+                    })
+                    .collect();
+
+                // the module, and the interpreter (a bytecode model calling the same applets)
+                let applet_config = {
+                    let mut c = sw::Config::from_name("wasm", opt).unwrap();
+                    c.set_direct(direct);
+                    c
+                };
+                let app = applet_models!(sw, applet_config);
+                let mut bytecode = {
+                    let mut c = sw::Config::from_name("bytecode", opt).unwrap();
+                    c.set_direct(direct);
+                    c.set_defuns((*app.config.df.clone().unwrap()).clone());
+                    let mut t = sw::Translator::new(c);
+                    use sw::Composer;
+                    t.set_num_params(2);
+                    let k = t.append_constant(sw::Complex::new(7.0, -2.0)).unwrap();
+                    t.append_fun(
+                        &sw::Slot::Temp(0),
+                        "f",
+                        &[sw::Slot::Param(0), sw::Slot::Const(k)],
+                        false,
+                    )
+                    .unwrap();
+                    t.append_fun(
+                        &sw::Slot::Temp(1),
+                        "g",
+                        &[sw::Slot::Temp(0), sw::Slot::Param(1)],
+                        false,
+                    )
+                    .unwrap();
+                    t.append_add(
+                        &sw::Slot::Out(0),
+                        &[sw::Slot::Temp(0), sw::Slot::Temp(1)],
+                        0,
+                    )
+                    .unwrap();
+                    t.compile().unwrap()
+                };
+                let interpreted: Vec<Vec<f64>> = inputs
+                    .iter()
+                    .map(|p| {
+                        let mut outs = vec![0.0; if complex { 2 } else { 1 }];
+                        bytecode.interpret(p, &mut outs);
+                        outs
+                    })
+                    .collect();
+                assert_eq!(bits(&interpreted), bits(&reference), "interpreter {tag}");
+
+                // the module: f once, though both the model and g call it
+                let wasm = app.wasm().unwrap();
+                let module = write_module(&d, &tag, wasm);
+                requests.push(json!({"module": module, "kind": "evaluate",
+                                     "points": points(&inputs)}));
+                want.push((tag, reference));
+            }
+        }
+    }
+    let Some(answer) = node(requests) else {
+        return;
+    };
+    for (a, (tag, w)) in answer.iter().zip(&want) {
+        assert_eq!(bits(&obs(a)), bits(w), "module {tag}");
+    }
+}
+
+#[test]
+fn applets_import_the_user_functions() {
+    use sw::Composer;
+    let d = dir("applet-imports");
+    let config = sw::Config::from_name("wasm", symbolica_opt(2, false)).unwrap();
+
+    // h(x) = sq(x) + 1, sq the host's
+    let mut df = sw::Defuns::new();
+    df.add_unary("sq").unwrap();
+    let mut c = config.clone();
+    c.set_defuns(df);
+    let mut t = sw::Translator::new(c);
+    t.set_num_params(1);
+    let one = t.append_constant(sw::Complex::new(1.0, 0.0)).unwrap();
+    t.append_external_fun(&sw::Slot::Temp(0), "sq", &[sw::Slot::Param(0)])
+        .unwrap();
+    t.append_add(
+        &sw::Slot::Out(0),
+        &[sw::Slot::Temp(0), sw::Slot::Const(one)],
+        0,
+    )
+    .unwrap();
+    let h = t.compile().unwrap().seal().unwrap();
+
+    // out0 = h(p0) * p1
+    let mut df = sw::Defuns::new();
+    df.add_applet("h", h);
+    let mut c = config;
+    c.set_defuns(df);
+    let mut t = sw::Translator::new(c);
+    t.set_num_params(2);
+    t.append_fun(&sw::Slot::Temp(0), "h", &[sw::Slot::Param(0)], false)
+        .unwrap();
+    t.append_mul(
+        &sw::Slot::Out(0),
+        &[sw::Slot::Temp(0), sw::Slot::Param(1)],
+        0,
+    )
+    .unwrap();
+    let app = t.compile().unwrap();
+    let module = write_module(&d, "imports", app.wasm().unwrap());
+    let inputs = applet_inputs(false);
+    let reference: Vec<Vec<f64>> = inputs
+        .iter()
+        .map(|p| vec![(p[0] * p[0] + 1.0) * p[1]])
+        .collect();
+    let Some(answer) = node(vec![
+        json!({"module": module, "kind": "evaluate", "points": points(&inputs),
+               "host": {"sq": "(x) => x * x"}}),
+        json!({"module": module, "kind": "evaluate", "points": points(&inputs)}),
+    ]) else {
+        return;
+    };
+    assert_eq!(bits(&obs(&answer[0])), bits(&reference));
+    // the applet's import is the module's: the host must supply it
+    let e = answer[1]["error"].as_str().unwrap();
+    assert!(e.contains("no host implementation for: sq"), "{e}");
+}
+
+#[test]
+fn applets_take_many_arguments() {
+    // a chain of 1000 additions overflows the test thread's stack in a debug build (the
+    // compiler's recursion, with or without applets)
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(many_arguments)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn many_arguments() {
+    use sw::Composer;
+    let d = dir("applet-arguments");
+    let n = 1000;
+    let mut config = sw::Config::from_name("wasm", symbolica_opt(2, false)).unwrap();
+    config.set_num_args(n as u32);
+
+    // the sum of its n arguments
+    let mut t = sw::Translator::new(config.clone());
+    t.set_num_params(n);
+    let zero = t.append_constant(sw::Complex::new(0.0, 0.0)).unwrap();
+    t.append_assign(&sw::Slot::Temp(0), &sw::Slot::Const(zero))
+        .unwrap();
+    for i in 0..n {
+        t.append_add(
+            &sw::Slot::Temp(i + 1),
+            &[sw::Slot::Temp(i), sw::Slot::Param(i)],
+            0,
+        )
+        .unwrap();
+    }
+    t.append_assign(&sw::Slot::Out(0), &sw::Slot::Temp(n))
+        .unwrap();
+    let sum = t.compile().unwrap().seal().unwrap();
+
+    // out0 = sum(0², 1², ..., (n-1)²)
+    let mut df = sw::Defuns::new();
+    df.add_applet("sum", sum);
+    let mut c = config;
+    c.set_defuns(df);
+    let mut t = sw::Translator::new(c);
+    t.set_num_params(0);
+    let mut args = Vec::new();
+    for i in 0..n {
+        let k = t
+            .append_constant(sw::Complex::new((i * i) as f64, 0.0))
+            .unwrap();
+        t.append_assign(&sw::Slot::Temp(i), &sw::Slot::Const(k))
+            .unwrap();
+        args.push(sw::Slot::Temp(i));
+    }
+    t.append_fun(&sw::Slot::Out(0), "sum", &args, false)
+        .unwrap();
+    let app = t.compile().unwrap();
+    let want = (n * (n - 1) * (2 * n - 1) / 6) as f64;
+    let module = write_module(&d, "many", app.wasm().unwrap());
+    if let Some(obs) = run(&module, "evaluate", &[vec![]], json!({})) {
+        assert_eq!(obs, vec![vec![want]]);
+    }
+}
+
+#[test]
+fn applets_are_checked() {
+    use sw::Composer;
+    let seal = |complex: bool, outs: usize| {
+        let config = sw::Config::from_name("wasm", symbolica_opt(2, complex)).unwrap();
+        let mut t = sw::Translator::new(config);
+        t.set_num_params(1);
+        for k in 0..outs {
+            t.append_assign(&sw::Slot::Out(k), &sw::Slot::Param(0))
+                .unwrap();
+        }
+        t.compile().unwrap().seal().unwrap()
+    };
+    let call = |complex: bool, applet: sw::Applet| {
+        let mut df = sw::Defuns::new();
+        df.add_applet("a", applet);
+        let mut config = sw::Config::from_name("wasm", symbolica_opt(2, complex)).unwrap();
+        config.set_defuns(df);
+        let mut t = sw::Translator::new(config);
+        t.set_num_params(1);
+        t.append_fun(&sw::Slot::Out(0), "a", &[sw::Slot::Param(0)], false)
+            .unwrap();
+        t.compile()
+    };
+    assert!(call(false, seal(false, 1)).is_ok());
+    assert!(call(true, seal(true, 1)).is_ok());
+    for (complex, applet, msg) in [
+        (false, seal(true, 1), "is complex, whereas"),
+        (true, seal(false, 1), "is real, whereas"),
+        (false, seal(false, 2), "only one output"),
+    ] {
+        match call(complex, applet) {
+            Ok(_) => panic!("{msg}: compiled"),
+            Err(e) => assert!(e.to_string().contains(msg), "{e}"),
+        }
+    }
+}
+
+#[test]
+fn recursive_applets_match_the_jit() {
+    // an applet that calls itself (`add_self`), called by a model: out0 = sum(p0) + p1
+    let d = dir("applet-recursion");
+    let opt = symbolica_opt(2, false);
+
+    let mut df = sw::Defuns::new();
+    df.add_self("me");
+    let mut config = sw::Config::from_name("wasm", opt).unwrap();
+    config.set_defuns(df);
+    let sum = sw::Compiler::with_config(config)
+        .translate(RECURSIVE.to_string(), 1)
+        .unwrap()
+        .seal()
+        .unwrap();
+    let mut df = sw::Defuns::new();
+    df.add_applet("sum", sum);
+    let mut config = sw::Config::from_name("wasm", opt).unwrap();
+    config.set_defuns(df);
+    let mut t = sw::Translator::new(config);
+    use sw::Composer;
+    t.set_num_params(2);
+    t.append_fun(&sw::Slot::Temp(0), "sum", &[sw::Slot::Param(0)], false)
+        .unwrap();
+    t.append_add(
+        &sw::Slot::Out(0),
+        &[sw::Slot::Temp(0), sw::Slot::Param(1)],
+        0,
+    )
+    .unwrap();
+    let app = t.compile().unwrap();
+    let module = write_module(&d, "sum", app.wasm().unwrap());
+
+    let mut df = symjit::Defuns::new();
+    df.add_self("me");
+    let mut config = symjit::Config::from_name("native", opt).unwrap();
+    config.set_defuns(df);
+    let sum = symjit::Compiler::with_config(config)
+        .translate(RECURSIVE.to_string(), 1)
+        .unwrap()
+        .seal()
+        .unwrap();
+    let mut df = symjit::Defuns::new();
+    df.add_applet("sum", sum);
+    let mut config = symjit::Config::from_name("native", opt).unwrap();
+    config.set_defuns(df);
+    let mut t = symjit::Translator::new(config);
+    use symjit::Composer as _;
+    t.set_num_params(2);
+    t.append_fun(
+        &symjit::Slot::Temp(0),
+        "sum",
+        &[symjit::Slot::Param(0)],
+        false,
+    )
+    .unwrap();
+    t.append_add(
+        &symjit::Slot::Out(0),
+        &[symjit::Slot::Temp(0), symjit::Slot::Param(1)],
+        0,
+    )
+    .unwrap();
+    let jit = t.compile().unwrap();
+
+    let inputs: Vec<Vec<f64>> = [0.0, 1.0, 5.0, 100.0, 2.5]
+        .iter()
+        .map(|n| vec![*n, 0.5])
+        .collect();
+    let reference: Vec<Vec<f64>> = inputs
+        .iter()
+        .map(|p| {
+            let mut outs = vec![0.0];
+            jit.evaluate(p, &mut outs);
+            outs
+        })
+        .collect();
+    assert_eq!(reference[3], vec![5050.5]);
+    if let Some(obs) = run(&module, "evaluate", &inputs, json!({})) {
+        assert_eq!(bits(&obs), bits(&reference));
+    }
+}

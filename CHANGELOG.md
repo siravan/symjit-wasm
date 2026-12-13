@@ -4,6 +4,18 @@
 
 ### New
 
+- `Defuns::add_applet(name, applet)`, as in symjit: a model calls another compiled model
+  (`Application::seal`) by name. The applet's code becomes a function of the calling module
+  (`applet1`, ... beside `run`; one per applet, however many callers), called as symjit's native
+  code calls one (arguments in the `__Arg` slots, the applet in direct mode on the caller's
+  frame); the applet's user functions become imports of the module (`user` in the shape), and
+  the stack is sized for the deepest chain of calls. The interpreter runs the applet's MIR.
+  Compiling a caller checks that the applet is real or complex as it is, with one output, no
+  states and a model memory of at most 16 values. `Applet` keeps the code (`WasmCode`) and MIR
+  for this. Saved applications record a call of an applet as `applet` (as symjit does) and load
+  when the `Defuns` given define it as one; before, such a file was refused. Tested against
+  symjit's JIT bit for bit (real and complex, both translators, nested applets, a recursive
+  applet) and the interpreter, with 1000 arguments, and with symjit's saves.
 - Complex `expm1` and `log1p` (`cplx_expm1`, `cplx_log1p`), as in symjit 2.29.7: in
   `rust/code.rs` for the interpreter and in `js/symjit.mjs` for modules. Both keep their
   accuracy for small |z|, where `exp(z) - 1` and `ln(1 + z)` lose it. Complex models that

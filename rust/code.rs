@@ -4,6 +4,8 @@ use spec_math::cephes64;
 use std::cell::Cell;
 use std::fmt;
 
+use super::applet::Applet;
+
 /*
  * Design Note:
  *
@@ -60,6 +62,9 @@ pub enum Func {
         f_scalar: *const std::ffi::c_void,
         env: *const std::ffi::c_void,
     },
+    /// another compiled model (`Defuns::add_applet`), as in symjit: called with its arguments
+    /// in memory (the `__Arg` stack slots); its code becomes a function of the calling module
+    App(Box<Applet>),
     Recursive,
 }
 
@@ -72,7 +77,7 @@ impl Func {
             Func::BinaryCplx(f) => *f as usize as u64,
             Func::PairedUnary(f) => *f as usize as u64,
             Func::Slice { f_scalar, .. } => *f_scalar as usize as u64,
-            Func::Import { .. } | Func::Recursive => 0,
+            Func::Import { .. } | Func::App(_) | Func::Recursive => 0,
         }
     }
 }

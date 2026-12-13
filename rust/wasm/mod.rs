@@ -50,6 +50,7 @@ mod generator_tests;
 mod tests;
 
 use anyhow::{anyhow, Result};
+use std::sync::Arc;
 
 use super::code::Func;
 use super::config::{Config, ABI_AREA, SPILL_AREA};
@@ -103,14 +104,17 @@ pub const SHAPE_SECTION: &str = "symjit";
 
 pub use encoder::custom_section;
 
+#[derive(Clone)]
 enum Item {
     Op(Op),
     /// `f64.const consts[idx]`; constants arrive after the code (`add_consts`)
     Const(u32),
     /// `call` to an imported function; indices are assigned in `seal`
     CallImport(String),
-    /// recursive `call` of `run` (`@self`)
+    /// recursive `call` of `run` (`@self`), or of the applet's own function in an applet
     CallSelf,
+    /// `call` of an applet's function (`Defuns::add_applet`), by the applet's name
+    CallApplet(String),
     /// `call_indirect` of a sliced function's trampoline (the table index is on the stack)
     CallSliced,
     /// `(sp - lowest) < frame`, sp on the stack: the lowest address is 0, or `__stack_limit`
@@ -127,10 +131,52 @@ enum Item {
     Ret,
 }
 
+#[derive(Clone)]
 struct ImportedFunc {
     name: String,
     arity: usize,
     complex: bool,
+    /// the user's function (`Defuns::add_func`, ...), not a math function of the host
+    user: bool,
+}
+
+/// `run` before the module is assembled: what a calling module needs to include it as a
+/// function of its own (`Defuns::add_applet`). Its constants are immediates, so the functions
+/// of one module share nothing but the imports (merged by name) and the stack.
+#[derive(Clone)]
+pub struct WasmCode {
+    body: Vec<Item>,
+    count_gen: u32,
+    frame_bytes: u32,
+    recursive: bool,
+    shared: bool,
+    imports: Vec<ImportedFunc>,
+    /// the applets it calls, by the names it calls them
+    applets: Vec<(String, Arc<WasmCode>)>,
+}
+
+impl WasmCode {
+    /// The deepest stack a call of this function takes (its frame and its applets' calls).
+    fn stack_bytes(&self) -> u32 {
+        let callee = self
+            .applets
+            .iter()
+            .map(|(_, a)| a.stack_bytes())
+            .max()
+            .unwrap_or(0);
+        self.frame_bytes.saturating_add(callee)
+    }
+
+    /// This function, then the applets it calls (each once, depth first), into `funcs`.
+    fn collect(self: &Arc<WasmCode>, funcs: &mut Vec<Arc<WasmCode>>) {
+        if funcs.iter().any(|f| Arc::ptr_eq(f, self)) {
+            return;
+        }
+        funcs.push(self.clone());
+        for (_, a) in self.applets.iter() {
+            a.collect(funcs);
+        }
+    }
 }
 
 pub struct WasmGenerator {
@@ -148,6 +194,12 @@ pub struct WasmGenerator {
     mem_size: u32,
     fast_mem_size: Option<u32>,
     unsupported: Vec<String>,
+    /// the applets called, by name, in order of first call
+    applets: Vec<(String, Arc<WasmCode>)>,
+    /// `run`, kept by `seal`
+    code: Option<Arc<WasmCode>>,
+    /// the user's functions the module imports, the applets' included (`seal`)
+    user_imports: Vec<String>,
     module: Vec<u8>,
 }
 
@@ -167,13 +219,22 @@ impl WasmGenerator {
             mem_size: 0,
             fast_mem_size: None,
             unsupported: Vec::new(),
+            applets: Vec::new(),
+            code: None,
+            user_imports: Vec::new(),
             module: Vec::new(),
         }
     }
 
-    /// The names of the functions the module imports, in order of first use.
-    pub fn imported_names(&self) -> Vec<String> {
-        self.imports.iter().map(|f| f.name.clone()).collect()
+    /// The user's functions the module imports, the applets' included (after `seal`): the host
+    /// must supply them.
+    pub fn user_imports(&self) -> Vec<String> {
+        self.user_imports.clone()
+    }
+
+    /// `run` as a function other modules can include (after `seal`).
+    pub fn code(&self) -> Option<Arc<WasmCode>> {
+        self.code.clone()
     }
 
     /// Fails if the compiled MIR used an operation this backend cannot lower yet.
@@ -189,10 +250,15 @@ impl WasmGenerator {
     }
 
     fn unsupported(&mut self, what: &str) {
+        self.note_unsupported(what);
+        self.op(Op::Unreachable);
+    }
+
+    // records `what` for `check` (while the module is assembled: no code is buffered then)
+    fn note_unsupported(&mut self, what: &str) {
         if !self.unsupported.iter().any(|s| s == what) {
             self.unsupported.push(what.to_string());
         }
-        self.op(Op::Unreachable);
     }
 
     fn op(&mut self, op: Op) {
@@ -222,10 +288,15 @@ impl WasmGenerator {
             )),
             Some(_) => Ok(()),
             None => {
+                let user = matches!(
+                    self.config.df.as_ref().and_then(|df| df.funcs.get(op)),
+                    Some(Func::Import { .. })
+                );
                 self.imports.push(ImportedFunc {
                     name: op.to_string(),
                     arity,
                     complex,
+                    user,
                 });
                 Ok(())
             }
@@ -257,6 +328,39 @@ impl WasmGenerator {
             self.load(Reg::Temp, L_STACK, 1);
         }
         Ok(())
+    }
+
+    // An applet (`Defuns::add_applet`), as symjit's native code calls one and as `call_self`
+    // calls `run`: its function, linked into this module, runs in direct mode with its
+    // arguments (the `__Arg` slots) as parameters, its model memory at the start of our stack
+    // frame (its result in Stack[0], and Stack[1] if complex).
+    fn call_applet(&mut self, op: &str, code: Arc<WasmCode>) {
+        match self.applets.iter().find(|(name, _)| name == op) {
+            Some((_, c)) if !Arc::ptr_eq(c, &code) => {
+                self.unsupported(&format!("two applets named `{}`", op));
+                return;
+            }
+            Some(_) => {}
+            None => self.applets.push((op.to_string(), code)),
+        }
+        self.op(Op::LocalGet(L_STACK));
+        self.op(Op::I32Const(0));
+        self.op(Op::I32Const(0));
+        self.op(Op::LocalGet(L_STACK));
+        self.op(Op::I32Const(8 * ABI_AREA as i32));
+        self.op(Op::I32Add);
+        self.body.push(Item::CallApplet(op.to_string()));
+        self.op(Op::If(BlockType::Empty));
+        self.op(Op::LocalGet(L_SAVED_SP));
+        self.op(Op::GlobalSet(G_SP));
+        self.op(Op::I32Const(1));
+        self.op(Op::Return);
+        self.op(Op::End);
+
+        self.load(Reg::Ret, L_STACK, 0);
+        if self.config.is_complex() {
+            self.load(Reg::Temp, L_STACK, 1);
+        }
     }
 
     // A sliced function, as symjit's native code calls it: `f_scalar(env, args, num_args,
@@ -540,10 +644,174 @@ impl WasmGenerator {
     }
 
     /// Lowers the buffered body and builds the module.
+    /// `run` as a `WasmCode`: the buffered body (constants as immediates) and what the module
+    /// needs to assemble it.
+    fn take_code(&mut self) -> WasmCode {
+        let mut body = Vec::with_capacity(self.body.len());
+        for item in std::mem::take(&mut self.body) {
+            body.push(match item {
+                Item::Const(idx) => match self.consts.get(idx as usize) {
+                    Some(v) => Item::Op(Op::F64Const(*v)),
+                    None => {
+                        self.note_unsupported(&format!("missing constant {}", idx));
+                        Item::Op(Op::Unreachable)
+                    }
+                },
+                item => item,
+            });
+        }
+        WasmCode {
+            body,
+            count_gen: self.count_gen,
+            frame_bytes: self.frame_bytes,
+            recursive: self.recursive,
+            shared: self.shared,
+            imports: self.imports.clone(),
+            applets: self.applets.clone(),
+        }
+    }
+
+    /// One function of the module: `code`'s body structured (flow.rs), its calls resolved.
+    #[allow(clippy::too_many_arguments)]
+    fn function(
+        &mut self,
+        code: &WasmCode,
+        name: &str,
+        idx: u32,
+        funcs: &[Arc<WasmCode>],
+        first_applet: u32,
+        imports: &[ImportedFunc],
+        run_ty: u32,
+        sliced_ty: u32,
+    ) -> Function {
+        let mut flow: Vec<Flow> = Vec::with_capacity(code.body.len());
+
+        for item in code.body.iter() {
+            if let Item::StackCheck(frame) = item {
+                if self.shared {
+                    flow.push(Flow::Op(Op::GlobalGet(G_HEAP_BASE)));
+                    flow.push(Flow::Op(Op::I32Sub));
+                }
+                flow.push(Flow::Op(Op::I32Const(*frame as i32)));
+                flow.push(Flow::Op(Op::I32LtU));
+                continue;
+            }
+            flow.push(match item {
+                Item::Op(op) => Flow::Op(op.clone()),
+                Item::Const(_) => unreachable!("constants are immediates in a WasmCode"),
+                Item::CallImport(name) => {
+                    let k = imports.iter().position(|f| &f.name == name).unwrap();
+                    Flow::Op(Op::Call(k as u32))
+                }
+                Item::CallSelf => Flow::Op(Op::Call(idx)),
+                Item::CallApplet(name) => {
+                    let callee = code
+                        .applets
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .and_then(|(_, a)| funcs.iter().position(|f| Arc::ptr_eq(f, a)));
+                    match callee {
+                        Some(k) => Flow::Op(Op::Call(first_applet + k as u32 - 1)),
+                        None => {
+                            self.note_unsupported(&format!("the applet `{}`", name));
+                            Flow::Op(Op::Unreachable)
+                        }
+                    }
+                }
+                Item::CallSliced => Flow::Op(Op::CallIndirect(sliced_ty)),
+                Item::StackCheck(_) => unreachable!(),
+                Item::Label(l) => Flow::Label(l.clone()),
+                Item::Branch(l) => Flow::Branch(l.clone()),
+                Item::BranchIf {
+                    cond,
+                    label,
+                    is_else,
+                } => Flow::BranchIf {
+                    cond: *cond,
+                    label: label.clone(),
+                    is_else: *is_else,
+                },
+                Item::CallFunclet(l) => Flow::CallFunclet(l.clone()),
+                Item::Ret => Flow::Ret,
+            });
+        }
+
+        let mut body = match flow::lower(flow, L_PC, L_RET_PC) {
+            Ok(body) => body,
+            Err(msg) => {
+                self.note_unsupported(&msg);
+                vec![Op::Unreachable]
+            }
+        };
+        body.push(Op::End);
+
+        let mut local_names: Vec<String> = [
+            "mem", "states", "idx", "params", "stack", "saved_sp", "i", "pc", "ret_pc", "ret",
+            "temp",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for k in 0..code.count_gen {
+            local_names.push(format!("r{}", k));
+        }
+
+        let f = Function {
+            type_idx: run_ty,
+            name: name.to_string(),
+            locals: vec![
+                (COUNT_I32_LOCALS, ValType::I32),
+                (2 + code.count_gen, ValType::F64),
+            ],
+            local_names,
+            body,
+        };
+        let size = f.body_size();
+        if size > MAX_FUNCTION_SIZE {
+            self.note_unsupported(&format!(
+                "a model this large (the code is {} bytes; WebAssembly hosts accept at most {} per function)",
+                size, MAX_FUNCTION_SIZE
+            ));
+        }
+        f
+    }
+
     fn build_module(&mut self) -> Vec<u8> {
         let mut m = Module::new();
 
-        for f in self.imports.iter() {
+        let code = Arc::new(self.take_code());
+        self.code = Some(code.clone());
+
+        // `run`, then the applets it calls, theirs included, each once
+        let mut funcs: Vec<Arc<WasmCode>> = Vec::new();
+        code.collect(&mut funcs);
+        self.shared = funcs.iter().any(|f| f.shared);
+        self.recursive = funcs.iter().any(|f| f.recursive);
+
+        // the imports of all of them, merged by name
+        let mut imports: Vec<ImportedFunc> = Vec::new();
+        for f in funcs.iter() {
+            for i in f.imports.iter() {
+                match imports.iter().find(|j| j.name == i.name) {
+                    Some(j) if j.arity != i.arity || j.complex != i.complex => {
+                        let msg = format!(
+                            "function `{}` called with {} and {} arguments by the model and its applets",
+                            i.name, j.arity, i.arity
+                        );
+                        self.note_unsupported(&msg);
+                    }
+                    Some(_) => {}
+                    None => imports.push(i.clone()),
+                }
+            }
+        }
+        self.user_imports = imports
+            .iter()
+            .filter(|f| f.user)
+            .map(|f| f.name.clone())
+            .collect();
+
+        for f in imports.iter() {
             let width = if f.complex { 2 } else { 1 };
             let ty = m.add_type(FuncType {
                 params: vec![ValType::F64; width * f.arity],
@@ -572,104 +840,59 @@ impl WasmGenerator {
             0
         };
 
-        let mut flow: Vec<Flow> = Vec::with_capacity(self.body.len());
+        let fast_mem_bytes = self.fast_mem_size.map(|n| align_stack(8 * n.max(1)));
+        // one wasm parameter per state; hosts reject more than MAX_PARAMS
+        let has_fast = fast_mem_bytes.is_some()
+            && !self.shared
+            && self.count_obs > 0
+            && self.count_states <= MAX_PARAMS;
+        // functions: run, fast, then the applets
+        let first_applet = run_idx + 1 + has_fast as u32;
 
-        for item in std::mem::take(&mut self.body) {
-            if let Item::StackCheck(frame) = item {
-                if self.shared {
-                    flow.push(Flow::Op(Op::GlobalGet(G_HEAP_BASE)));
-                    flow.push(Flow::Op(Op::I32Sub));
-                }
-                flow.push(Flow::Op(Op::I32Const(frame as i32)));
-                flow.push(Flow::Op(Op::I32LtU));
-                continue;
-            }
-            flow.push(match item {
-                Item::Op(op) => Flow::Op(op),
-                Item::Const(idx) => match self.consts.get(idx as usize) {
-                    Some(v) => Flow::Op(Op::F64Const(*v)),
-                    None => {
-                        self.unsupported(&format!("missing constant {}", idx));
-                        Flow::Op(Op::Unreachable)
-                    }
-                },
-                Item::CallImport(name) => {
-                    let k = self.imports.iter().position(|f| f.name == name).unwrap();
-                    Flow::Op(Op::Call(k as u32))
-                }
-                Item::CallSelf => Flow::Op(Op::Call(run_idx)),
-                Item::CallSliced => Flow::Op(Op::CallIndirect(sliced_ty)),
-                Item::StackCheck(_) => unreachable!(),
-                Item::Label(l) => Flow::Label(l),
-                Item::Branch(l) => Flow::Branch(l),
-                Item::BranchIf {
-                    cond,
-                    label,
-                    is_else,
-                } => Flow::BranchIf {
-                    cond,
-                    label,
-                    is_else,
-                },
-                Item::CallFunclet(l) => Flow::CallFunclet(l),
-                Item::Ret => Flow::Ret,
-            });
-        }
-
-        let mut body = match flow::lower(flow, L_PC, L_RET_PC) {
-            Ok(body) => body,
-            Err(msg) => {
-                self.unsupported(&msg);
-                vec![Op::Unreachable]
-            }
-        };
-        body.push(Op::End);
-
-        let mut local_names: Vec<String> = [
-            "mem", "states", "idx", "params", "stack", "saved_sp", "i", "pc", "ret_pc", "ret",
-            "temp",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        for k in 0..self.count_gen {
-            local_names.push(format!("r{}", k));
-        }
-
-        let run = Function {
-            type_idx: run_ty,
-            name: "run".to_string(),
-            locals: vec![
-                (COUNT_I32_LOCALS, ValType::I32),
-                (2 + self.count_gen, ValType::F64),
-            ],
-            local_names,
-            body,
-        };
-        let size = run.body_size();
-        if size > MAX_FUNCTION_SIZE {
-            self.unsupported(&format!(
-                "a model this large (the code is {} bytes; WebAssembly hosts accept at most {} per function)",
-                size, MAX_FUNCTION_SIZE
-            ));
-        }
+        let run = self.function(
+            &code,
+            "run",
+            run_idx,
+            &funcs,
+            first_applet,
+            &imports,
+            run_ty,
+            sliced_ty,
+        );
         m.funcs.push(run);
 
-        let fast_mem_bytes = self.fast_mem_size.map(|n| align_stack(8 * n.max(1)));
+        if has_fast {
+            let fast = self.fast_function(&mut m, run_idx, fast_mem_bytes.unwrap_or(8));
+            m.funcs.push(fast);
+        }
 
-        if let Some(mem_bytes) = fast_mem_bytes.filter(|_| !self.shared) {
-            // one wasm parameter per state; hosts reject more than MAX_PARAMS
-            if self.count_obs > 0 && self.count_states <= MAX_PARAMS {
-                let fast = self.fast_function(&mut m, run_idx, mem_bytes);
-                m.funcs.push(fast);
-            }
+        for (k, f) in funcs.iter().enumerate().skip(1) {
+            let name = format!("applet{}", k);
+            let idx = first_applet + k as u32 - 1;
+            let func = self.function(
+                f,
+                &name,
+                idx,
+                &funcs,
+                first_applet,
+                &imports,
+                run_ty,
+                sliced_ty,
+            );
+            m.funcs.push(func);
         }
 
         // stack region [0, heap_base): room for several frames (for a deep recursion
-        // in recursive models), within MAX_STACK, but always for two frames
-        let frame = self.frame_bytes.saturating_add(fast_mem_bytes.unwrap_or(0));
+        // in recursive models), within MAX_STACK, but always for two frames; a frame is
+        // the deepest chain of calls into applets
+        let fast_bytes = if has_fast {
+            fast_mem_bytes.unwrap_or(0)
+        } else {
+            0
+        };
+        let frame = code.stack_bytes().saturating_add(fast_bytes);
         if frame > MAX_FRAME {
-            self.unsupported(&format!(
+            self.note_unsupported(&format!(
                 "a stack frame of {} bytes (the limit is {})",
                 frame, MAX_FRAME
             ));
@@ -720,7 +943,7 @@ impl WasmGenerator {
             kind: ExportKind::Func,
             idx: run_idx,
         });
-        if m.funcs.len() > 1 {
+        if has_fast {
             m.exports.push(Export {
                 name: "fast".to_string(),
                 kind: ExportKind::Func,
@@ -1163,6 +1386,7 @@ impl Generator for WasmGenerator {
             | Func::BinaryCplx(_)
             | Func::Import { .. }
             | Func::Slice { .. }
+            | Func::App(_)
             | Func::Recursive => {}
             Func::PairedUnary(_) => self.unsupported(&format!("function `{}`", op)),
         }
@@ -1172,6 +1396,18 @@ impl Generator for WasmGenerator {
     fn call(&mut self, op: &str, num_args: usize) -> Result<()> {
         if op == "@self" {
             return self.call_self();
+        }
+
+        let applet = match self.config.df.as_ref().and_then(|df| df.funcs.get(op)) {
+            Some(Func::App(app)) => {
+                app.check_call(op, &self.config)?;
+                Some(app.code.clone())
+            }
+            _ => None,
+        };
+        if let Some(code) = applet {
+            self.call_applet(op, code);
+            return Ok(());
         }
 
         let sliced = match self.config.df.as_ref().and_then(|df| df.funcs.get(op)) {

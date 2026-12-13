@@ -14,7 +14,9 @@ Based on [symjit](https://github.com/siravan/symjit) 2.29.5, with the WebAssembl
   dependencies (region, libc, hugepage, memmap2, corosensei, rand, wide);
 * `Application` holds the module (`wasm()`) and the bytecode interpreter (`interpret`, for
   testing); it has no `exec_*`, `evaluate_*`, `call` or `fast_func`;
-* `Applet` is a light struct: the module and the shape of its calls (`Application::seal`);
+* `Applet` is a light struct: the module and the shape of its calls (`Application::seal`); it
+  also keeps its code for the modules of models that call it (`Defuns::add_applet`, as
+  in symjit: the applet becomes a function of the calling module);
 * `Defuns` declares user-defined functions, which the module imports from its host, and holds
   sliced functions (Rust closures, `add_sliced_func`, since 0.3.0), which modules made by the
   compiler built for WebAssembly call through its function table (`docs/WASM.md`); since 0.3.0

@@ -6,6 +6,7 @@ use std::fmt;
 use std::slice::from_raw_parts;
 use std::sync::Arc;
 
+use super::applet::Applet;
 use super::code::Func;
 use super::types::{ElemType, Element};
 
@@ -67,6 +68,10 @@ where
 ///   symjit. The interpreter calls them; a module calls them through the compiler's own
 ///   memory and function table, so only when the compiler runs as WebAssembly (wasm32) and
 ///   the module runs beside it, linked by `js/symjit.mjs` (`docs/WASM.md`).
+///
+/// * applets (`add_applet`): other compiled models of one output (`Application::seal`), as in
+///   symjit. The module calls them as functions of its own (their code is linked in); the
+///   interpreter runs their MIR.
 ///
 /// `add_self` declares the name by which a model calls itself (recursion).
 #[derive(Clone, Default)]
@@ -173,6 +178,15 @@ impl Defuns {
             elem_type: T::get_type(T::default()),
         }));
         Ok(())
+    }
+
+    /// Defines `name` as another compiled model (`Application::seal`), as symjit's `add_applet`.
+    /// Its arguments are its parameters (it has no states) and its one output (re, im if
+    /// complex) is the result; the calling model must be real or complex as it is. Checked
+    /// when a model calling it is compiled.
+    pub fn add_applet(&mut self, name: &str, app: Applet) {
+        self.funcs
+            .insert(name.to_string(), Func::App(Box::new(app)));
     }
 
     /// Declares `name` as the model itself: calling it is a recursive call.
